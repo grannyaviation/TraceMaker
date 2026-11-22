@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/route_job.hpp"
 
+#include "app/chains.hpp"
+
 #include <cstdlib>
 #include <algorithm>
 #include <bit>
@@ -11,6 +13,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,6 +35,8 @@
 #include "crules/names.hpp"
 #include "drc/copper.hpp"
 #include "drc/drc.hpp"
+#include "drc/fit_rules.hpp"
+#include "route/obstacles.hpp"
 #include "drc/refill.hpp"
 #include "drc/rule_engine.hpp"
 #include "geom/clip.hpp"
@@ -45,6 +50,7 @@
 #include "passes/pour.hpp"
 #include "passes/stitch.hpp"
 #include "passes/style.hpp"
+#include "passes/octilinear.hpp"
 #include "passes/widen.hpp"
 #include "report/render.hpp"
 #include "report/run_report.hpp"
@@ -54,6 +60,23 @@
 
 namespace tmk::app {
 namespace {
+
+// Crossings per connection above which a two-layer board is flagged for more layers (M26 F9). On srj20 the eight boards above it were never
+// routed clean; the highest board that was is 11.0 (bench/records/m26/f9).
+constexpr double kTwoLayerCrossings = 11.5;
+
+// A supply net by its name (D184): the last hierarchy component is GND, VCC, VDD, VSS, VEE, VBUS, VIN, VBAT, VSYS, VMOT, VPP or PWR
+// (optionally with an A/D/P prefix and an A/D/IO/Q suffix, then '_', '-', '.', '+', a digit or nothing), starts with '+', or is a voltage
+// such as 3V3, 5V, -12V or 1.8V. Stricter than crules::power_like_name (D25, a soft placer objective), which also takes sense lines
+// (VInSense) and KiCad's pin-derived names (Net-(U4-LOCAL_PWR...)): widening those costs room for nothing.
+bool supply_net_name(std::string_view name) {
+  static const std::regex word(R"(^(A|D|P)?(GND|VCC|VDD|VSS|VEE|VBUS|VIN|VBAT|VBATT|VSYS|VMOT|VPP|PWR)(A|D|IO|Q)?([-_.+0-9].*)?$)", std::regex::icase);
+  static const std::regex volts(R"(^[+-]?[0-9]+([.,][0-9]+)?V([0-9]+)?(_.*)?$)", std::regex::icase);
+  const std::string leaf(crules::net_leaf(name));
+  if (leaf.empty()) return false;
+  if (leaf[0] == '+') return true;
+  return std::regex_match(leaf, word) || std::regex_match(leaf, volts);
+}
 
 __attribute__((format(printf, 1, 2))) std::string fmt(const char* f, ...) {
   char buf[1024];
@@ -224,11 +247,21 @@ RouteJobResult run_route_job(RouteJob job) {
     if (job.log) job.log(line);
   };
   auto& opt = job.opt;
+  // --time-total (D186): one deadline for the job. `cap` gives a stage at most what is left of it.
+  const auto job_t0 = std::chrono::steady_clock::now();
+  auto total_left = [&] { return job.time_total_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - job_t0).count(); };
+  auto cap = [&](double s) { return job.time_total_s > 0 ? std::min(s, total_left()) : s; };
+  constexpr double kMinStage = 1.0;  // seconds: a stage with less than this left is skipped
+  if (job.time_total_s < 0) throw std::invalid_argument("--time-total: expected seconds (> 0), or 0 for off");
+  if (!(job.rescue_share > 0 && job.rescue_share <= 1)) throw std::invalid_argument("--rescue-share: expected a fraction in (0, 1]");
+  if (job.time_total_s > 0) opt.time_limit_s = job.time_total_s * (job.rescue && !opt.relax ? job.rescue_share : 1.0);
   // The live page (core/live.hpp): what this job is and where it is.
   live::field("board", job.in);
   if (!job.out.empty()) live::field("output", job.out);
-  live::field("budget", (opt.work_budget > 0 ? fmt("%ld work, ", opt.work_budget) : std::string()) + fmt("--time %.0f s, %d thread%s", opt.time_limit_s,
-                        job.threads, job.threads == 1 ? "" : "s") + (opt.relax ? ", relax" : ""));
+  live::field("budget", (opt.work_budget > 0 ? fmt("%ld work, ", opt.work_budget) : std::string()) +
+                            (job.time_total_s > 0 ? fmt("--time-total %.0f s (plain run %.0f s), ", job.time_total_s, opt.time_limit_s)
+                                                  : fmt("--time %.0f s, ", opt.time_limit_s)) +
+                            fmt("%d thread%s", job.threads, job.threads == 1 ? "" : "s") + (opt.relax ? ", relax" : ""));
   if (job.view) live::field("viewer port", std::to_string(job.view_port));
   live::field("stage", "reading the board");
   auto lb = io::read_board_file(job.in);
@@ -306,6 +339,41 @@ RouteJobResult run_route_job(RouteJob job) {
     for (auto& c : rules.classes) c.clearance = std::min(c.clearance, job.class_clearance_cap);
   if (job.class_via_cap > 0)
     for (auto& c : rules.classes) c.via_diameter = std::min(c.via_diameter, job.class_via_cap);
+  nlohmann::json fit_summary;
+  if (job.fit_rules || !job.fit_rules_from.empty()) {
+    drc::FitOptions fo;
+    fo.clearance_floor = static_cast<Coord>(std::llround(job.fit_clearance_floor_mm * 1e6));
+    fo.edge_floor = static_cast<Coord>(std::llround(job.fit_edge_floor_mm * 1e6));
+    std::optional<model::Board> fit_ref;
+    if (!job.fit_rules_from.empty()) fit_ref = io::read_board_file(job.fit_rules_from).board;
+    const auto fit = fit_ref ? drc::fit_rules(*fit_ref, rules, fo) : drc::fit_rules(lb.board, rules, fo);
+    fit_summary = {{"reference", job.fit_rules_from.empty() ? job.in : job.fit_rules_from}, {"violations", fit.violations}, {"changes", nlohmann::json::array()}};
+    for (const auto& c : fit.changes) {
+      fit_summary["changes"].push_back({{"rule", c.rule}, {"from_mm", nm_to_mm(c.from)}, {"to_mm", nm_to_mm(c.to)}, {"evidence", c.evidence}, {"note", c.note}});
+      log(fmt("rule fit: %s %.4g mm -> %.4g mm (%d %s)", c.rule.c_str(), nm_to_mm(c.from), nm_to_mm(c.to), c.evidence, c.note.empty() ? "violations on the reference" : c.note.c_str()));
+    }
+    // Mask openings the board's own pads already bridge (route/obstacles.hpp, set_soft_bridged_masks).
+    const route::Obstacles fit_obs(lb.board, rules);
+    if (const int bridged = fit_obs.bridged_mask_openings(); bridged > 0) {
+      opt.soft_bridged_masks = true;
+      fit_summary["bridged_mask_openings"] = bridged;
+      log(fmt("rule fit: %d pad solder-mask openings already expose another net's pad: they no longer keep tracks out (KiCad reports solder_mask_bridge there, as on the board itself)", bridged));
+    }
+    // Pad openings the reference's own tracks run through (route/obstacles.hpp, set_soft_pad_masks); a few are slips, not a practice.
+    if (const int crossed = [&] { model::Board rb = fit_ref ? *fit_ref : lb.board; return route::Obstacles(rb, rules).mask_openings_over_tracks(); }(); crossed >= fo.min_evidence) {
+      opt.soft_pad_masks = true;
+      fit_summary["mask_openings_over_tracks"] = crossed;
+      log(fmt("rule fit: %d pad solder-mask openings have another net's track or via in them on the reference: pad openings no longer keep tracks out (KiCad reports solder_mask_bridge there, as on the reference)", crossed));
+    }
+    // Openings drawn as graphics over pads (solder jumpers; doc 05 §48, D127): the existing --soft-mask-graphics, turned on by the evidence.
+    if (const int drawn = fit_obs.mask_graphics_over_pads(); drawn > 0 && !opt.soft_mask_graphics) {
+      opt.soft_mask_graphics = true;
+      fit_summary["mask_graphics_over_pads"] = drawn;
+      log(fmt("rule fit: %d solder-mask openings drawn as graphics lie over pads: mask graphics no longer keep tracks out (--soft-mask-graphics)", drawn));
+    }
+    if (fit.changes.empty() && !opt.soft_bridged_masks && !opt.soft_mask_graphics && !opt.soft_pad_masks) log("rule fit: the reference's copper breaks none of the fitted rules; nothing relaxed");
+    else if (!fit.changes.empty()) log(fmt("rule fit: %zu values relaxed; the output breaks the board's stated rules where they were (KiCad's DRC will report it)", fit.changes.size()));
+  }
   // Zones without a fill (a generated board, or one saved before filling; doc 05 §54): left unfilled, the router does not see the planes,
   // so a plane net's pads are joined by tracks round the board (1,773 mm of GND and +54V track, some on the other net's plane layer, on
   // a 1,194-connection WholeBoard board) and fine-pitch escapes fight them. Filled in memory as KiCad will fill them and routed with soft
@@ -423,6 +491,8 @@ RouteJobResult run_route_job(RouteJob job) {
   const bool stitch_return = job.stitch_vias == "return" || job.stitch_vias == "all";
   std::vector<passes::WidenOptions::Target> widen_targets;
   std::vector<passes::StitchOptions::ReturnNet> stitch_returns;
+  if (job.power_width_mm < 0 || job.power_width_mm > 20) throw std::invalid_argument("--power-width: expected a width in millimetres (0 to 20)");
+  if (job.power_width_mm > 0) job.widen_power = true;  // routed wide first, then topped up where room is left
   // "PATTERN=VALUE": the nets whose name matches the pattern (KiCad wildcards), and the text after the last '='.
   auto pattern_nets = [&](const std::string& opt_name, const std::string& entry, std::string& value) {
     const auto eq = entry.rfind('=');
@@ -579,6 +649,37 @@ RouteJobResult run_route_job(RouteJob job) {
       log("component rules: generated custom rules written to " + side);
     }
   }
+  // --power-width (D184): supply nets get the width unless a target is stated, and every net with a target is routed at it first.
+  std::vector<Coord> wide_floor;  // by net: the class width a wide net is necked to at its pads
+  if (job.power_width_mm > 0) {
+    const Coord pw = static_cast<Coord>(std::llround(job.power_width_mm * 1e6));
+    std::vector<Coord> best(lb.board.nets.size(), 0);
+    for (const auto& t : widen_targets)
+      if (static_cast<std::size_t>(t.net) < best.size()) best[static_cast<std::size_t>(t.net)] = std::max(best[static_cast<std::size_t>(t.net)], t.width);
+    std::vector<std::uint8_t> paired(lb.board.nets.size(), 0);
+    for (const auto& [a, b2] : opt.pair_nets) paired[static_cast<std::size_t>(a)] = paired[static_cast<std::size_t>(b2)] = 1;
+    int supply = 0;
+    for (const auto& n : lb.board.nets)
+      if (n.id > 0 && !paired[static_cast<std::size_t>(n.id)] && best[static_cast<std::size_t>(n.id)] == 0 && supply_net_name(n.name)) {
+        widen_targets.push_back({n.id, pw, "power"});
+        best[static_cast<std::size_t>(n.id)] = pw;
+        ++supply;
+      }
+    wide_floor.assign(lb.board.nets.size(), 0);
+    std::string names;
+    int wide = 0;
+    for (const auto& n : lb.board.nets) {
+      const auto i = static_cast<std::size_t>(n.id);
+      if (n.id <= 0 || best[i] == 0 || paired[i]) continue;
+      const Coord cw = std::max(rules.class_for(n.name).track_width, rules.minimums.track_width);
+      if (best[i] <= cw) continue;
+      opt.preferred_widths.push_back({n.name, best[i]});
+      wide_floor[i] = cw;
+      ++wide;
+      if (names.size() < 200) names += (names.empty() ? "" : ", ") + n.name + fmt(" %.2f", nm_to_mm(best[i]));
+    }
+    log(fmt("power widths: %d supply nets at %.2f mm; %d nets routed wide first%s%s", supply, job.power_width_mm, wide, wide ? ": " : "", names.c_str()));
+  }
   // Custom rules the router cannot apply (unreadable conditions, position-dependent disallow rules) are named
   // here, not only by `tracemaker drc`: the routed board may break them (rule 6).
   std::vector<std::string> engine_warnings;  // kept for the run report's list of what was not read
@@ -667,13 +768,22 @@ RouteJobResult run_route_job(RouteJob job) {
       log("warning: net class " + c.name + " names tuning profile " + c.tuning_profile + ", which the project does not define (KiCad: missing_tuning_profile)");
   // Critical nets (issue #24, doc 05 §44): the names the user gave and, with --critical-auto, the nets the component rules' roles make critical.
   std::vector<crules::CriticalNet> critical;
+  bool critical_audit_only = false;
   {
     const bool si = job.si_rules;
     const bool want_auto = job.critical_auto || si;
     const bool want_first = job.critical_first || si;
     const double via_mult = job.critical_via_given || !si ? job.critical_via_mult : 3.0;
     const double split = job.split_cost_given || !si ? job.split_cost : 4.0;
-    if (!job.critical_nets.empty() || want_auto) {
+    // Audit only: no critical option given, a plane to audit against. The nets are found as --critical-auto finds them and handed to nothing but the
+    // audit after the route, so the copper is the run's without it.
+    bool plane = false;
+    for (const auto& z : lb.board.zones) plane = plane || (!z.rule_area && z.net > 0);
+    plane = plane && lb.board.copper_count() > 1;
+    const bool audit_only = job.critical_audit && plane && job.critical_nets.empty() && !want_auto && !want_first && !job.critical_via_given &&
+                            !job.split_cost_given && !job.split_hard && job.critical_via_max == 0;
+    critical_audit_only = audit_only;
+    if (!job.critical_nets.empty() || want_auto || audit_only) {
       std::map<model::NetId, crules::CriticalNet> found;
       for (const auto& n : lb.board.nets) {
         if (n.id <= 0 || n.name.empty()) continue;
@@ -683,7 +793,7 @@ RouteJobResult run_route_job(RouteJob job) {
             break;
           }
       }
-      if (want_auto) {
+      if (want_auto || audit_only) {
         const auto& cat = crules::builtin_catalogue();
         crules::Overrides ov;  // the user's override file (doc 15 §6.3) changes what a part is, and so which nets are critical
         if (!job.rules_override.empty()) ov = crules::load_overrides_file(job.rules_override, cat);
@@ -697,6 +807,11 @@ RouteJobResult run_route_job(RouteJob job) {
       for (const auto& [id, c] : found) critical.push_back(c);
       std::stable_sort(critical.begin(), critical.end(), [](const crules::CriticalNet& a, const crules::CriticalNet& c) { return a.tier < c.tier; });
     }
+    if (audit_only) {
+      if (!critical.empty())
+        log(fmt("critical nets: %zu found (component roles and differential pairs), audited after the route only; --critical-auto and the options of "
+                "doc 05 §44 route them with care, --no-critical-audit skips the audit", critical.size()));
+    } else {
     for (const auto& c : critical) opt.critical.emplace_back(lb.board.nets[static_cast<std::size_t>(c.net)].name, c.tier);
     opt.critical_first = want_first && !critical.empty();
     opt.critical_via_mult = via_mult;
@@ -720,6 +835,7 @@ RouteJobResult run_route_job(RouteJob job) {
       log(fmt("critical nets: %zu%s%s", critical.size(), lines.empty() ? "" : " - ", lines.c_str()));
       log(fmt("  routed first: %s; via cost x%.3g; over a plane void: %s", opt.critical_first ? "yes" : "no", opt.critical_via_mult,
               opt.split_hard ? "not allowed" : opt.split_cost > 0 ? fmt("+%.3g pitches per lattice step", opt.split_cost).c_str() : "free"));
+    }
     }
   }
   if (!job.warm_pcb.empty()) {  // copper of an earlier solution (looser rules, legalised): the router keeps what is legal
@@ -897,14 +1013,24 @@ RouteJobResult run_route_job(RouteJob job) {
     nlohmann::json pass_rows = nlohmann::json::array();
     double rescue_s = 0;
     int last_routed = res.routed;
-    for (const bool warm : passes) {
+    for (std::size_t pi = 0; pi < passes.size(); ++pi) {
+      const bool warm = passes[pi];
       if (res.routed >= res.connections) break;
       route::RouterOptions o2 = opt;
+      if (job.time_total_s > 0) {  // the passes left share what is left of the job's time (D186)
+        const double left = total_left();
+        if (left < kMinStage) {
+          log(fmt("rescue: skipped, --time-total (%.0f s) is used up", job.time_total_s));
+          break;
+        }
+        o2.time_limit_s = left / static_cast<double>(passes.size() - pi);
+      }
       o2.relax = true;
       o2.relax_late = false;
       o2.sink = nullptr;
       o2.rounds = 0, o2.round_work = 0;  // relax's own: rounds of 20 M until complete or --time
       if (warm) o2.start_routes = &plain_routes;
+      o2.warm_floor = false;  // the pass's result is kept only if it beats the plain one anyway
       if (opt.work_budget > 0) {
         constexpr long kRescueRound = 20'000'000;
         const long rounds = std::max(1L, (opt.work_budget + kRescueRound - 1) / kRescueRound);
@@ -915,7 +1041,7 @@ RouteJobResult run_route_job(RouteJob job) {
       if (opt.sink) opt.sink->publish(server::stage("rescue", "begin", fmt("%s: %d connections open", mode, res.connections - res.routed)));
       log(fmt("rescue (%s): %d of %d connections are open; routing again with relax (%s%s)", mode, res.connections - res.routed, res.connections,
               warm ? "from the plain routes, " : "from nothing, ",
-              opt.work_budget > 0 ? fmt("%d round%s of %ld work", o2.rounds, o2.rounds == 1 ? "" : "s", o2.round_work).c_str() : fmt("up to %.0f s", opt.time_limit_s).c_str()));
+              opt.work_budget > 0 ? fmt("%d round%s of %ld work", o2.rounds, o2.rounds == 1 ? "" : "s", o2.round_work).c_str() : fmt("up to %.0f s", o2.time_limit_s).c_str()));
       route_t0 = std::chrono::steady_clock::now();
       if (warm || passes.size() == 1) live::field("first pass", fmt("%d of %d routed", routed_before, res.connections));
       live_stage = fmt("rescue (%s): ", mode);
@@ -1029,6 +1155,13 @@ RouteJobResult run_route_job(RouteJob job) {
       route::RouterOptions o2 = opt;
       o2.advice = ap.set;
       o2.sink = nullptr;
+      if (job.time_total_s > 0) {
+        if (total_left() < kMinStage) {
+          stop(fmt("--time-total (%.0f s) is used up", job.time_total_s));
+          break;
+        }
+        o2.time_limit_s = cap(o2.time_limit_s);
+      }
       route_t0 = std::chrono::steady_clock::now();
       live_stage = fmt("advisor round %d: ", round);
       Run next = run_once(o2, round, false);
@@ -1071,7 +1204,11 @@ RouteJobResult run_route_job(RouteJob job) {
   nlohmann::json repair_summary;
   std::optional<model::Board> board_before_repair;  // the input as read, for the report's DRC "before" when the repair lifted some of it
   nlohmann::json removed_items;                      // the input's tracks and vias the repair lifted, in the --emit-items layout
-  if (job.repair != "off" && (job.repair == "on" || input_copper) && res.routed < res.connections) {
+  route::RouteResult gone_input;                     // the same copper as items
+  int islands_cut = 0;                               // groups of copper that joined no pad after the run, taken off (D198)
+  if (job.repair != "off" && (job.repair == "on" || input_copper) && res.routed < res.connections && job.time_total_s > 0 && total_left() < kMinStage)
+    log(fmt("repair: skipped, --time-total (%.0f s) is used up", job.time_total_s));
+  else if (job.repair != "off" && (job.repair == "on" || input_copper) && res.routed < res.connections) {
     live::field("stage", "repair windows");
     if (opt.sink) opt.sink->publish(server::stage("repair", "begin", fmt("%d connections open", res.connections - res.routed)));
     passes::RepairOptions ro = job.repair_opt;
@@ -1082,22 +1219,23 @@ RouteJobResult run_route_job(RouteJob job) {
     }
     for (const auto& g : opt.buses) ro.keep_nets.insert(ro.keep_nets.end(), g.nets.begin(), g.nets.end());
     if (ro.time_limit_s <= 0) ro.time_limit_s = opt.time_limit_s;
+    ro.time_limit_s = std::max(cap(ro.time_limit_s), 0.0);
     log(fmt("repair: %d of %d connections are open; lifting the unlocked copper within %s mm of each and routing again (%ld work per attempt)",
             res.connections - res.routed, res.connections, [&] {
               std::string r;
               for (const double x : ro.radii_mm) r += (r.empty() ? "" : ", ") + fmt("%g", x);
               return r;
             }().c_str(), ro.step_work));
+    ro.threads = job.threads;
     const auto rep = passes::repair_open(*route_board, rules, res, opt, ro, log);
     all_work.phase[static_cast<std::size_t>(route::WorkPhase::Cleanup)].expansions += rep.work;
     repair_summary = rep.summary();
     if (rep.changed) {
       board_before_repair = lb.board;
       // The lifted copper of the input, for --emit-items (the KiCad plugin removes it from the open board in the same commit).
-      route::RouteResult gone;
-      for (const int i : rep.ripped_tracks) gone.tracks.push_back(lb.board.tracks[static_cast<std::size_t>(i)]);
-      for (const int i : rep.ripped_vias) gone.vias.push_back(lb.board.vias[static_cast<std::size_t>(i)]);
-      removed_items = items_json(lb.board, gone);
+      for (const int i : rep.ripped_tracks) gone_input.tracks.push_back(lb.board.tracks[static_cast<std::size_t>(i)]);
+      for (const int i : rep.ripped_vias) gone_input.vias.push_back(lb.board.vias[static_cast<std::size_t>(i)]);
+      removed_items = items_json(lb.board, gone_input);
       // The lifted copper of the input leaves the document and the models (route_board is lb.board or a copy of it with rule areas
       // added, so their track and via indices agree).
       model::Board* models[2] = {&lb.board, route_board == &with_rules ? &with_rules : nullptr};
@@ -1121,6 +1259,46 @@ RouteJobResult run_route_job(RouteJob job) {
             repair_summary["kept"].get<int>(), rep.open_before, rep.open_after, rep.ripped_tracks.size(), rep.ripped_vias.size(), rep.seconds));
     if (opt.sink) opt.sink->publish(server::stage("repair", "end", fmt("open %d -> %d", rep.open_before, rep.open_after)));
     route_t0 = std::chrono::steady_clock::now();  // the repair had a time limit of its own; the refill repair below gets its own too
+  }
+  // Copper the run left joined to no pad (doc 20 §2.14, D198): a piece of a route whose other part was lifted, here or in an earlier
+  // rung of `route --finish`. The router counts pads and calls the board complete; KiCad reports the piece as unconnected.
+  if (!job.keep_islands) {
+    const model::Board& before = board_before_repair ? *board_before_repair : lb.board;
+    const auto cut = passes::padless_islands(before, lb.board, res.tracks, res.vias);
+    if (cut.any()) {
+      islands_cut = cut.islands;
+      std::size_t new_gone = 0;
+      if (!cut.base_tracks.empty() || !cut.base_vias.empty()) {
+        if (!board_before_repair) board_before_repair = lb.board;
+        for (const int i : cut.base_tracks) gone_input.tracks.push_back(lb.board.tracks[static_cast<std::size_t>(i)]);
+        for (const int i : cut.base_vias) gone_input.vias.push_back(lb.board.vias[static_cast<std::size_t>(i)]);
+        removed_items = items_json(lb.board, gone_input);
+        model::Board* models[2] = {&lb.board, route_board == &with_rules ? &with_rules : nullptr};
+        for (const int i : cut.base_tracks)
+          if (lb.board.tracks[static_cast<std::size_t>(i)].node != sexpr::kNoNode) lb.doc.remove(lb.board.tracks[static_cast<std::size_t>(i)].node);
+        for (const int i : cut.base_vias)
+          if (lb.board.vias[static_cast<std::size_t>(i)].node != sexpr::kNoNode) lb.doc.remove(lb.board.vias[static_cast<std::size_t>(i)].node);
+        for (model::Board* m : models) {
+          if (!m) continue;
+          for (auto it = cut.base_tracks.rbegin(); it != cut.base_tracks.rend(); ++it) m->tracks.erase(m->tracks.begin() + *it);
+          for (auto it = cut.base_vias.rbegin(); it != cut.base_vias.rend(); ++it) m->vias.erase(m->vias.begin() + *it);
+        }
+      }
+      std::vector<model::Track> kt;
+      std::vector<model::Via> kv;
+      for (std::size_t i = 0; i < res.tracks.size(); ++i)
+        if (!cut.new_track_cut[i]) kt.push_back(res.tracks[i]);
+      for (std::size_t i = 0; i < res.vias.size(); ++i)
+        if (!cut.new_via_cut[i]) kv.push_back(res.vias[i]);
+      new_gone = res.tracks.size() - kt.size() + res.vias.size() - kv.size();
+      if (new_gone > 0) {
+        res.tracks = std::move(kt);
+        res.vias = std::move(kv);
+        res.conn_routes.clear();  // no longer the copper of the routes of one plan
+      }
+      log(fmt("%d pieces of copper that joined no pad taken off: %zu tracks and vias of the input, %zu of this run", cut.islands,
+              cut.base_tracks.size() + cut.base_vias.size(), new_gone));
+    }
   }
   // Soft zones (doc 05 §36): the router cut through stale fills and trusted them for connectivity. Refill them for
   // the new copper as KiCad will, count what is still unconnected, and route those connections again with the
@@ -1149,7 +1327,7 @@ RouteJobResult run_route_job(RouteJob job) {
     refill_summary = {{"zones", rf.zones}, {"unconnected", before}, {"warnings", rf.warnings}};
     unconnected_after_refill = before;
     // The repair has the first pass's work budget but only what is left of the time limit (rule 5).
-    const double time_left = opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
+    const double time_left = cap(opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count());
     if (before > 0 && job.refill_repair && time_left <= 0) log("refill repair: skipped, the time limit is used up");
     if (before > 0 && job.refill_repair && time_left > 0) {
       route::RouterOptions o2 = opt;
@@ -1210,7 +1388,7 @@ RouteJobResult run_route_job(RouteJob job) {
                     pad.number.c_str());
       }
       log(fmt("thermal reliefs: %zu starved by the new copper (%s)", starved.size(), pads.c_str()));
-      const double thermal_time = opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
+      const double thermal_time = cap(opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count());
       if (job.refill_repair && thermal_time <= 0) log("thermal repair: skipped, the time limit is used up");
       if (job.refill_repair && thermal_time > 0) {
         const Coord clearance = std::max(rules.minimums.clearance, rules.classes.empty() ? Coord{0} : rules.default_class().clearance);
@@ -1274,7 +1452,7 @@ RouteJobResult run_route_job(RouteJob job) {
         int tried = 0, kept_pads = 0;
         std::size_t ripped = 0;
         for (std::size_t i = 0; i < starved.size() && s_cur > 0; ++i) {
-          const double left = opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
+          const double left = cap(opt.time_limit_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count());
           if (left <= 0) {
             log("thermal repair: stopped, the time limit is used up");
             break;
@@ -1339,7 +1517,7 @@ RouteJobResult run_route_job(RouteJob job) {
   // After-route passes (doc 05 §39). Each works on the routed copper as a transaction: its result is judged by
   // the number of unconnected items (after a refill when fills are soft or vias were added) and dropped if that
   // number went up.
-  nlohmann::json widen_summary, stitch_summary;
+  nlohmann::json widen_summary, stitch_summary, octilinear_summary;
   bool plane_zones = false;
   for (const auto& z : route_board->zones) plane_zones = plane_zones || (!z.rule_area && z.net > 0);
   const bool si_stitch = job.si_rules && job.si_stitch && !critical.empty() && plane_zones && route_board->copper_count() > 1;
@@ -1374,6 +1552,29 @@ RouteJobResult run_route_job(RouteJob job) {
       return true;
     };
     auto mm = [](Coord v) { return fmt("%.3f", nm_to_mm(v)); };
+    if (!wide_floor.empty()) {  // tracks routed wide (D184) are necked to the pads they end in before anything is topped up
+      const int necks = passes::neck_at_pads(*route_board, res.tracks, wide_floor);
+      int wide_tracks = 0;
+      for (const auto& t : res.tracks)
+        wide_tracks += static_cast<std::size_t>(t.net) < wide_floor.size() && wide_floor[static_cast<std::size_t>(t.net)] > 0 && t.width > wide_floor[static_cast<std::size_t>(t.net)];
+      log(fmt("power widths: %d tracks wider than their class, %d necks at pads", wide_tracks, necks));
+    }
+    if (job.octilinear) {  // before widening: the doglegs are checked at the widths they were routed at, then widened like any track
+      passes::OctilinearOptions oo;
+      oo.soft_zones = opt.soft_zones;
+      oo.work_limit = job.pass_work;
+      oo.min_leg_widths = job.octilinear_min_leg;
+      auto straight = res.tracks;
+      const auto orr = passes::octilinear_tracks(*route_board, rules, straight, res.vias, oo);
+      bool kept = orr.replaced > 0;
+      if (kept) kept = no_worse(judge(res.tracks, res.vias, opt.soft_zones), judge(straight, res.vias, opt.soft_zones));
+      log(fmt("octilinear: %d of %d off-angle tracks replaced by doglegs (%d with no room, %d with a short leg, %d with an acute corner), %ld checks%s%s",
+              orr.replaced, orr.off_angle, orr.no_room, orr.short_leg, orr.acute, orr.checks, orr.out_of_work ? " (work budget used up)" : "",
+              orr.replaced > 0 && !kept ? "; discarded: a net has more unconnected items with it" : ""));
+      octilinear_summary = {{"off_angle", orr.off_angle}, {"replaced", kept ? orr.replaced : 0}, {"no_room", orr.no_room}, {"short_leg", orr.short_leg},
+                            {"acute", orr.acute}, {"checks", orr.checks}, {"kept", kept}};
+      if (kept) res.tracks = std::move(straight);
+    }
     if (job.widen_power) {
       if (opt.sink) opt.sink->publish(server::stage("widen", "begin", "power track widening"));
       passes::WidenOptions wo;
@@ -1593,7 +1794,7 @@ RouteJobResult run_route_job(RouteJob job) {
   }
   // Critical nets after the route (issue #24): vias, length and the plane crossings of each, so the three rules can be judged on the board they produced.
   nlohmann::json critical_summary;
-  if (!critical.empty()) {
+  if (!critical.empty() || critical_audit_only) {  // audit only with none found: the report says the board was looked at
     std::map<model::NetId, int> vias_by_net;
     std::map<model::NetId, double> length_by_net;
     for (const auto& v : res.vias) ++vias_by_net[v.net];
@@ -1615,6 +1816,7 @@ RouteJobResult run_route_job(RouteJob job) {
       }
     }
     critical_summary = nlohmann::json::object();
+    critical_summary["mode"] = critical_audit_only ? "audit" : "route";  // audit: found and audited by default, the route did not treat them apart
     critical_summary["options"] = {{"first", opt.critical_first}, {"via_mult", opt.critical_via_mult}, {"split_cost", opt.split_cost}, {"split_hard", opt.split_hard},
                                    {"via_max", job.critical_via_max}};
     critical_summary["nets"] = nlohmann::json::array();
@@ -1758,6 +1960,13 @@ RouteJobResult run_route_job(RouteJob job) {
     if (congested > 0)
       next.push_back(fmt("%d pin%s open through congestion: more search (%s--work, --variants) or more copper layers (--try-layers 2,4 routes each count "
                          "and compares them)", congested, congested == 1 ? " is" : "s are", job.rescue || opt.relax ? "" : "the relax rescue without --no-rescue, "));
+    // M26 F9: on two layers, connections whose straight lines cross this often (per connection) were never routed clean on srj20;
+    // calibration in bench/records/m26/f9.
+    if (congested > 0 && lb.board.copper_count() == 2 && res.connections > 0 &&
+        static_cast<double>(res.line_crossings) / res.connections >= kTwoLayerCrossings)
+      next.push_back(fmt("the connections' straight lines cross %.1f times each (%ld crossings for %d connections): two-layer boards this crossed were "
+                         "not routed clean in testing; consider a third or fourth layer (--try-layers 2,4)",
+                         static_cast<double>(res.line_crossings) / res.connections, res.line_crossings, res.connections));
     for (const auto& n : next) log("  next: " + n.get<std::string>());
     why_open = {{"pins", pads.size()}, {"walled_in", proved.size()}, {"soft_only", soft_only}, {"congested", congested}, {"neck_down", neck},
                 {"via_in_pad", vip}, {"proved", proved}, {"neck_pins", neck_pins}, {"next", next}, {"seconds", why_s}};
@@ -1785,7 +1994,7 @@ RouteJobResult run_route_job(RouteJob job) {
                  {"vias", res.vias.size()},  {"seconds", job_seconds},         {"variant_seconds", res.seconds},
                  {"expansions", res.expansions}, {"pitch_mm", nm_to_mm(res.pitch)}, {"failures", res.failures},
                  {"variant", best_index}, {"variant_name", best_name}, {"escape_corridors", res.escape_corridors},
-                 {"escape_corridor_mm", res.escape_corridor_mm}, {"package_pin_edges", res.package_pin_edges}, {"escape_reclaimed", res.escape_reclaimed},
+                 {"escape_corridor_mm", res.escape_corridor_mm}, {"package_pin_edges", res.package_pin_edges}, {"line_crossings", res.line_crossings}, {"escape_reclaimed", res.escape_reclaimed},
                  {"bundle_groups", res.bundle_groups}, {"bundle_spines", res.bundle_spines}, {"bundle_conns", res.bundle_conns}, {"bundle_lanes", res.bundle_lanes}, {"tunnels", res.tunnels},
                  {"stacked_vias", res.stacked_vias}};
   if (!variant_rows.empty()) out.summary["variants"] = std::move(variant_rows);
@@ -1804,9 +2013,12 @@ RouteJobResult run_route_job(RouteJob job) {
   if (!advice_summary.is_null()) out.summary["advice"] = advice_summary;
   if (!rescue_summary.is_null()) out.summary["rescue"] = rescue_summary;
   if (!repair_summary.is_null()) out.summary["repair"] = repair_summary;
+  if (islands_cut > 0) out.summary["islands_cut"] = islands_cut;
   if (!why_open.is_null()) out.summary["why_open"] = why_open;
+  if (!fit_summary.is_null()) out.summary["fitted_rules"] = fit_summary;
   if (!cr_classes.empty()) out.summary["component_rule_net_classes"] = cr_classes;
   if (!widen_summary.is_null()) out.summary["widen"] = widen_summary;
+  if (!octilinear_summary.is_null()) out.summary["octilinear"] = octilinear_summary;
   if (!stitch_summary.is_null()) out.summary["stitch"] = stitch_summary;
   if (!pour_summary.is_null()) out.summary["pours"] = pour_summary;
   out.summary["copper_layers"] = lb.board.copper_count();
@@ -1882,7 +2094,7 @@ RouteJobResult run_route_job(RouteJob job) {
     char date[32];
     std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
     out.summary["run"] = {{"version", std::string(version())}, {"board", name},  {"input", job.in},          {"output", job.out},
-                          {"date", date},                      {"seed", opt.seed}, {"work_budget", opt.work_budget}, {"time_limit_s", opt.time_limit_s},
+                          {"date", date},                      {"seed", opt.seed}, {"work_budget", opt.work_budget}, {"time_limit_s", opt.time_limit_s}, {"time_total_s", job.time_total_s},
                           {"variants", variants},              {"threads", threads}};
     if (!job.options_given.is_null()) out.summary["run"]["options"] = job.options_given;
   }
@@ -2012,6 +2224,141 @@ RouteJobResult run_layer_advisor(RouteJob job, std::vector<int> counts) {
                : fmt("layers: no count tried completes; %d copper layers left the fewest open (%d)%s", best_count, best_open,
                      final_out.empty() ? "" : ("; written to " + final_out).c_str()));
   best->summary["layers"] = {{"tried", tried}, {"chosen", best_count}, {"complete", complete}};
+  best->summary["run"]["output"] = final_out;
+  best->summary["run"]["input"] = job.in;
+  if (!final_items.empty()) std::ofstream(final_items) << best->items.dump();
+  if (!final_json.empty()) std::ofstream(final_json) << best->summary.dump(1);
+  return std::move(*best);
+}
+
+RouteJobResult run_finish(RouteJob job, std::vector<int> extra_layers, bool masks_rung, bool fresh_rung, bool chains_rung) {
+  namespace fs = std::filesystem;
+  auto log = [&](const std::string& line) {
+    if (job.log) job.log(line);
+  };
+  if (job.out.empty()) throw std::invalid_argument("--finish: needs --output (each rung starts from the board the rung before wrote)");
+  if (job.copper_layers > 0 && !extra_layers.empty()) throw std::invalid_argument("--finish-layers and --copper-layers: give one");
+  std::sort(extra_layers.begin(), extra_layers.end());
+  extra_layers.erase(std::unique(extra_layers.begin(), extra_layers.end()), extra_layers.end());
+  const std::string final_out = job.out, final_json = job.json_out, final_items = job.items_out;
+  const fs::path stem = fs::path(final_out).replace_extension();
+  auto tmp_of = [&](int k) { return stem.string() + fmt(".finish-%d.kicad_pcb", k); };
+  auto remove_tmp = [&](const std::string& pcb) {
+    if (pcb.empty()) return;
+    for (const char* ext : {".kicad_pcb", ".kicad_pro", ".kicad_prl", ".kicad_dru"}) fs::remove(fs::path(pcb).replace_extension(ext));
+  };
+  const int layers0 = io::read_board_file(job.in).board.copper_count();
+
+  struct Rung {
+    std::string name;
+    bool fit = false;
+    int layers = 0;  // 0 = as the board
+    bool masks = false;
+    bool fresh = false;  // from the board as given, not on top of the rung before
+    bool chains = false; // no routing run: the rip-up chains that close are put on the board (app::measure_chains, D200)
+  };
+  std::vector<Rung> rungs{{"as given", false, 0, false}, {"fitted rules", true, 0, false}};
+  // On top is not always the better order: with other rules the whole board may route where the earlier copper is in the way (PCBench
+  // PCIE: 0 open fitted from nothing, 1-2 on top). Kept, like every rung, only when fewer connections are open.
+  if (fresh_rung) rungs.push_back({"fitted rules, from the board as given", true, 0, false, true});
+  if (masks_rung) rungs.push_back({"fitted rules, pad mask openings open to tracks", true, 0, true});
+  // Rip-up chains before a layer is added, and once more after the last layer: a connection left by the order of the routing
+  // closes when its blockers move, and that is cheaper than a layer (PCBench MonApollo: 1 open after six rungs, 0 after its chain).
+  if (chains_rung) rungs.push_back({"rip-up chains", false, 0, false, false, true});
+  for (const int add : extra_layers)
+    if (add > 0) rungs.push_back({fmt("fitted rules%s, %d copper layers", masks_rung ? ", pad mask openings open to tracks" : "", layers0 + add), true, layers0 + add, masks_rung});
+  if (chains_rung && !extra_layers.empty()) rungs.push_back({"rip-up chains", false, 0, false, false, true});
+
+  nlohmann::json rows = nlohmann::json::array();
+  std::optional<RouteJobResult> best;
+  std::string best_tmp;
+  int best_open = 0;
+  for (std::size_t k = 0; k < rungs.size(); ++k) {
+    const Rung& rg = rungs[k];
+    if (rg.chains) {
+      const std::string tmp = tmp_of(static_cast<int>(k));
+      log(fmt("finish: rung %zu of %zu: %s (%d open)", k + 1, rungs.size(), rg.name.c_str(), best_open));
+      const auto t0 = std::chrono::steady_clock::now();
+      ChainsOptions co;
+      co.seed = job.opt.seed;
+      co.apply_out = tmp;
+      const nlohmann::json cj = measure_chains(best_tmp, co, false);
+      const auto& ap = cj["applied"];
+      const bool written = ap.value("written", false);
+      const int open = written ? ap.value("open_after", best_open) : best_open;
+      const bool kept = written && open < best_open;
+      rows.push_back({{"rung", rg.name}, {"open_before", best_open}, {"open_after", open}, {"kept", kept},
+                      {"copper_layers", best->summary.value("copper_layers", layers0)}, {"chains", cj["tally"]},
+                      {"seconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()}});
+      log(fmt("finish: rung %zu (%s): %d open%s", k + 1, rg.name.c_str(), open, kept ? "" : " (no better: discarded)"));
+      if (kept) {
+        copy_project_files(best_tmp, tmp);
+        remove_tmp(best_tmp);
+        best_tmp = tmp;
+        best_open = open;
+        // The summary of the rung before, with the counts of the board as it is now.
+        const int conns = best->summary.value("connections", 0);
+        best->summary["open"] = open;
+        best->summary["routed"] = conns - open;
+        if (conns > 0) best->summary["completion_pct"] = 100.0 * (conns - open) / conns;
+        best->summary.erase("failures");
+        fs::copy_file(best_tmp, final_out, fs::copy_options::overwrite_existing);
+        copy_project_files(job.in, final_out);
+      } else {
+        remove_tmp(tmp);
+      }
+      if (best_open == 0) break;
+      continue;
+    }
+    RouteJob j = job;
+    j.out = tmp_of(static_cast<int>(k));
+    j.json_out.clear();
+    j.items_out.clear();
+    j.hold = false;
+    if (best && !rg.fresh) {
+      j.in = best_tmp;
+      j.reroute = false;  // what the rungs before routed stays
+      j.warm_pcb.clear();
+    }
+    if (rg.fit) {
+      // Fitted to the board as given, never to the copper an earlier rung laid: the router's own tracks are not evidence of what the designer accepted.
+      if (j.fit_rules_from.empty()) j.fit_rules_from = job.in;
+      j.repair = "on";
+      j.repair_opt.select = "both";
+      j.repair_opt.focus = true;
+    }
+    if (rg.layers > 0) j.copper_layers = rg.layers;
+    if (rg.masks) j.opt.soft_pad_masks = true;
+    j.log = [&, k](const std::string& line) { log(fmt("[rung %zu] ", k + 1) + line); };
+    log(fmt("finish: rung %zu of %zu: %s%s", k + 1, rungs.size(), rg.name.c_str(), best ? fmt(" (%d open)", best_open).c_str() : ""));
+    RouteJobResult r = run_route_job(std::move(j));
+    const int open = r.unconnected_after_refill >= 0 ? r.unconnected_after_refill : r.result.connections - r.result.routed;
+    const bool kept = !best || open < best_open;
+    nlohmann::json row = {{"rung", rg.name}, {"open_before", best ? nlohmann::json(best_open) : nlohmann::json()}, {"open_after", open}, {"kept", kept},
+                          {"copper_layers", rg.layers > 0 ? rg.layers : (best ? best->summary.value("copper_layers", layers0) : layers0)},
+                          {"seconds", r.summary.value("seconds", 0.0)}};
+    if (r.summary.contains("fitted_rules")) row["fitted_rules"] = r.summary["fitted_rules"];
+    if (r.summary.contains("repair")) row["repair"] = {{"open_before", r.summary["repair"].value("open_before", 0)}, {"open_after", r.summary["repair"].value("open_after", 0)}};
+    rows.push_back(row);
+    log(fmt("finish: rung %zu (%s): %d open%s", k + 1, rg.name.c_str(), open, kept ? "" : " (no better: discarded)"));
+    const std::string tmp = tmp_of(static_cast<int>(k));
+    if (kept) {
+      remove_tmp(best_tmp);
+      best = std::move(r);
+      best_tmp = tmp;
+      best_open = open;
+      // The output is written after every rung that is kept: a ladder stopped part-way (time, memory) leaves its best board, not nothing.
+      fs::copy_file(best_tmp, final_out, fs::copy_options::overwrite_existing);
+      copy_project_files(job.in, final_out);
+    } else {
+      remove_tmp(tmp);
+    }
+    if (best_open == 0) break;
+  }
+  remove_tmp(best_tmp);
+  log(best_open == 0 ? fmt("finish: complete after %zu rung%s; written to %s", rows.size(), rows.size() == 1 ? "" : "s", final_out.c_str())
+                     : fmt("finish: %d open after every rung; written to %s", best_open, final_out.c_str()));
+  best->summary["finish"] = {{"rungs", rows}, {"complete", best_open == 0}, {"open", best_open}};
   best->summary["run"]["output"] = final_out;
   best->summary["run"]["input"] = job.in;
   if (!final_items.empty()) std::ofstream(final_items) << best->items.dump();

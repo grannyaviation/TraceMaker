@@ -197,6 +197,24 @@ Records D1–D131 were converted from the rows of this table on 2026-10-21; thei
 | [D180](decisions/D180.md) | Session daemon and the KiCad action that routes selected nets through it | accepted |
 | [D181](decisions/D181.md) | --txn 1 stays off by default after the tier A-D run | accepted |
 | [D182](decisions/D182.md) | Benchmark harness stops a board at 4 x --time + 120 s | accepted |
+| [D183](decisions/D183.md) | Group E: features for a finished, usable KiCad board | accepted |
+| [D184](decisions/D184.md) | Power nets routed wide from the start (--power-width) | accepted |
+| [D185](decisions/D185.md) | The plugin reads per-project settings and shows the run report | accepted |
+| [D186](decisions/D186.md) | One time limit for the whole run (--time-total) | accepted |
+| [D187](decisions/D187.md) | Octilinear doglegs after the route | accepted |
+| [D188](decisions/D188.md) | Return-path audit of critical nets in every run report | accepted |
+| [D189](decisions/D189.md) | CPU fields skip the rows that cannot change | accepted |
+| [D190](decisions/D190.md) | Placement closure: a bandit over kinds of placement change until the board routes | accepted |
+| [D191](decisions/D191.md) | M26: finish srj20's last BGA boards with a reserved fanout | accepted |
+| [D192](decisions/D192.md) | Exact courtyard outlines and closure moves that keep the input's overlaps | accepted |
+| [D193](decisions/D193.md) | tui jobs screen and rerun advice | accepted |
+| [D194](decisions/D194.md) | Rule fit: relax the rules a board's own copper already breaks | accepted |
+| [D195](decisions/D195.md) | Repair windows along the connection's bare-board route, focused attempts | accepted |
+| [D196](decisions/D196.md) | route --finish: rungs on top of one another towards a complete board | accepted |
+| [D197](decisions/D197.md) | Rule fit from a reference: pad mask openings its tracks cross | accepted |
+| [D198](decisions/D198.md) | Copper that joins no pad is taken off, and generated ids never repeat | accepted |
+| [D199](decisions/D199.md) | One search's memory is limited | accepted |
+| [D200](decisions/D200.md) | Rip-up chains are applied: chains --apply and a ladder rung | accepted |
 <!-- END decision index -->
 
 ## Risks

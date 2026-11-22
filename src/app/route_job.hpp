@@ -47,6 +47,10 @@ struct RouteJob {
   bool split_cost_given = false;           // as critical_via_given (else +4 with si_rules)
   bool split_hard = false;                 // such cells are closed to critical nets
   bool si_rules = false;
+  // Report only (doc 18 §20 E4, doc 05 §81): with none of the options above, the nets --critical-auto would find are still audited after the
+  // route on a board with a plane, so every run report says whether their return paths are sound. Nothing about the route changes;
+  // --no-critical-audit turns it off.
+  bool critical_audit = true;
   // With si_rules: layer changes of critical nets that the reference-return audit finds without a stitch get return-path stitching vias
   // of their plane net (doc 05 §57); --no-si-stitch turns it off.
   bool si_stitch = true;
@@ -78,6 +82,8 @@ struct RouteJob {
   // board, whose copper the plain run cannot move); "on": also on a board routed from nothing here; "off".
   std::string repair = "auto";
   passes::RepairOptions repair_opt;
+  // Copper that joins no pad after the run, and is the run's doing, is taken off (passes::padless_islands, D198). true keeps it.
+  bool keep_islands = false;
   // --only-net / --skip-net patterns (KiCad wildcards or regular expressions, as net-class patterns): only_nets keeps the nets that
   // match any pattern, skip_nets leaves those that match unrouted. Resolved against the board into RouterOptions::skip_nets.
   std::vector<std::string> only_nets, skip_nets;
@@ -90,6 +96,11 @@ struct RouteJob {
   // Zones without a fill (doc 05 §54): filled in memory before routing and routed with soft zones, so a plane net's pads drop a via into
   // their plane instead of being joined by tracks; --no-fill-planes turns it off (the zones are then ignored while routing).
   bool fill_planes = true;
+  // --fit-rules (doc 20 §2.8, D194): relax the rules the board's own copper already breaks to what that copper has (drc/fit_rules.hpp).
+  // The reference is the input board, or `fit_rules_from` (an earlier layout of the same board; its tracks also give class widths and vias).
+  bool fit_rules = false;
+  std::string fit_rules_from;
+  double fit_clearance_floor_mm = 0.09, fit_edge_floor_mm = 0.0;
   std::string warm_pcb;           // --warm-pcb: a routed board whose tracks and vias are the starting point (kept where legal under the input's rules; nets of one connection)
   std::string rules_override;     // --rules-override: user override file (JSON, doc 15 §6.3); empty = none
   Coord class_clearance_cap = 0;  // experiments: net-class clearances above this are lowered to it, in memory (0 = off)
@@ -111,6 +122,11 @@ struct RouteJob {
   bool rescue = true;
   bool why_open = true;  // explain open connections: pins the fixed copper walls in (doc 20 §2.4); --no-why-open
   std::string rescue_mode = "both";  // --rescue-mode: warm (relax from the plain run's routes), fresh (from nothing), both (warm, then fresh; D163)
+  // --time-total S (D186, M23 E6): one wall-clock limit for the whole job. Every stage that otherwise gets --time again (the relax rescue's
+  // passes, advisor rounds, repair windows, the refill and thermal repairs) gets at most what is left, and a stage with under a second left
+  // is skipped. With the rescue possible the plain run gets `rescue_share` of it, else all. 0 = off (each stage gets --time).
+  double time_total_s = 0;
+  double rescue_share = 0.75;  // measured: 0.75 routed more than 0.5 and than --time T/3 per stage (bench/records/m23-e6)
   // --no-tracks-on / --layer-cost (doc 05 §29): copper layer names, and "LAYER=FACTOR" entries. Resolved against
   // the board into opt.no_track_layers / opt.layer_cost_pm; an unknown layer or a bad factor throws.
   std::vector<std::string> no_tracks_on;
@@ -130,6 +146,14 @@ struct RouteJob {
   // a target (--widen-net "PATTERN=WIDTH_MM", or a width the component rules computed) are widened towards it.
   bool widen_power = false;
   std::vector<std::string> widen_nets;
+  // --power-width MM (D184): supply nets (by name: GND*, VCC*, VDD*, VBUS*, VIN*, +..., 3V3 ...) get MM as their widening target unless a
+  // target is stated, every net with a target is routed at it first (RouterOptions::preferred_widths) and necked to its pads afterwards,
+  // and --widen-power runs. 0 = off.
+  double power_width_mm = 0;
+  // --octilinear (D187, M23 E3): new tracks off the eight directions become doglegs of two that are on them where the exact check allows,
+  // judged like the other passes (kept only if no net has more unconnected items). Off by default.
+  bool octilinear = false;
+  double octilinear_min_leg = 0.5;  // --octilinear-min-leg: shortest leg, in track widths (0 = any); 0.5 measured (bench/records/m23-e3)
   // --stitch-vias: "planes" (vias of a plane's net on a grid where its fills overlap on two or more layers),
   // "return" (a plane via near each via of the signals that need a reference plane: component rules of kind
   // reference_plane, and --stitch-return "PATTERN=PLANE_NET"), or "all". Empty = off.
@@ -163,6 +187,16 @@ RouteJobResult run_route_job(RouteJob job);
 // the board cannot take (inner layers that are not empty) is reported and skipped. When none completes, the result of the count that
 // left the fewest connections open is returned (the first such count on a tie).
 RouteJobResult run_layer_advisor(RouteJob job, std::vector<int> counts);
+
+// `route --finish` (doc 20 §2.12, D196): rungs that each start from the board the rung before wrote, so what is routed stays routed and
+// only the open connections are searched. Rung 1 is the job as given. Rung 2 routes what is open with the rules fitted to the board's own
+// copper (`fit_rules`, or `fit_rules_from` when the job names a reference) and the repair windows along each connection's bare-board route
+// and round its ends. Each entry of `extra_layers` (e.g. 2, 4) is one more rung with that many copper layers added to the input's count.
+// With `fresh_rung`, a rung after the second routes the board as given with the fitted rules from the start (not on top) and is kept when it
+// leaves fewer open. With `masks_rung`, a rung before the layers lets tracks through pad solder-mask openings (RouterOptions::soft_pad_masks), and the layer
+// rungs keep that. The ladder stops at the first rung with nothing open; a rung that does not lower the open count is discarded (rule 4). The summary's
+// "finish" lists every rung with what it relaxed. Needs an output path.
+RouteJobResult run_finish(RouteJob job, std::vector<int> extra_layers, bool masks_rung = false, bool fresh_rung = false, bool chains_rung = false);
 
 // Buses (doc 05 §38): the groups `specs` ("NAME=PATTERN") name on the board, then, with `detect`, the groups found in
 // the net names that share no net with an earlier group. Each group gets the skew limit of the board's custom

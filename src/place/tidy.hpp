@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Tidy pass (`tracemaker-place --tidy`, doc 04 §11): after the placement is final, make it look like a hand layout
+// Tidy pass (`tracemaker-place --tidy`, doc 04 §13): after the placement is final, make it look like a hand layout
 // without making it less legal. Three greedy, deterministic steps, each move of a movable part accepted only where
 // the exact legality test (Legality::legal, the part taken out of the index first, as the legaliser does) passes:
 //   1. grid snap: the footprint origin to the nearest legal of the four surrounding grid points;

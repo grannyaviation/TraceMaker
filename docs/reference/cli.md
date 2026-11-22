@@ -51,6 +51,11 @@ SUBCOMMANDS:
   causes                      Why connections stay open on a routed board: each open connection
                               is routed again with other nets' copper removed near its ends,
                               away from them or everywhere (doc 05 §55)
+  chains                      How deep a rip-up chain each open connection of a routed board
+                              needs: the nets to lift for it, and whether they route again (a
+                              measurement; doc 20 §2.9)
+  fit-rules                   Rules a board's own copper breaks, and the values route
+                              --fit-rules would relax them to (read-only; doc 20 §2.8)
   cuts                        Cut test of a routed board's topology: cuts between pads and vias
                               that cannot hold their wires, vias with no room in their cell
                               (doc 05 §67)
@@ -259,6 +264,10 @@ OPTIONS:
           --escape-plan, --no-escape-plan{false}
                               Reserve escape corridors for the pins of dense packages (QFP,
                               BGA) before routing
+          --soft-pad-masks    Pad solder-mask openings do not keep other nets' tracks and vias
+                              out; KiCad reports solder_mask_bridge where one lies in an
+                              opening (judgement; --fit-rules-from turns it on when the
+                              reference does it; doc 20 §2.13)
           --soft-copper-graphics
                               Board copper graphics (polygons on a copper layer, e.g. an
                               EasyEDA import's pours) take the net of the one net whose pads,
@@ -291,6 +300,14 @@ OPTIONS:
           --vias-off-pads-below FLOAT
                               Pad width (mm) below which --keep-vias-off-pads applies (default
                               2)
+          --time-total FLOAT:NONNEGATIVE
+                              One time limit for the whole run, seconds: the plain run gets
+                              --rescue-share of it when the relax rescue may follow, and every
+                              later stage (rescue passes, advisor rounds, repairs) at most what
+                              is left; without it each stage gets --time again (D186). 0 = off
+          --rescue-share FLOAT:FLOAT in [0.01 - 1]
+                              With --time-total: the plain run's share of it when the relax
+                              rescue may follow (default 0.75)
           --no-rescue{false}  Do not route again with --relax when connections are left open
                               (by default the rescue runs, each pass on a budget of its own,
                               --time and --work again, and a result is kept only if it is
@@ -323,6 +340,29 @@ OPTIONS:
                               vias of one net between two pads or junctions) stops growing
                               (default 64)
           --repair-conns INT  Repair: open connections tried at most (default 64)
+          --search-mem INT:NONNEGATIVE
+                              Memory one search may take for its state, in MB, in every variant
+                              running at once (default 4096; 0 = no limit). A search over it
+                              runs with one direction state per point (as the fast-bends
+                              variants), then in a window drawn in to fit; a connection whose
+                              two ends alone need more is left open
+          --keep-islands      Keep copper that joins no pad after the run (default: a piece of
+                              a route this run left standing, with no pad on it, is taken off;
+                              KiCad reports such a piece as unconnected)
+          --repair-focus      Repair: an attempt routes only the open connection's net and the
+                              nets it lifted copper of (default: everything that is open)
+          --repair-variants INT:INT in [1 - 64]
+                              Repair: portfolio variants run for each attempt, the best taken
+                              (default 1: one router with the run's options)
+          --repair-select TEXT:{ends,route,both}
+                              Repair: where the copper to lift is looked for. ends (default):
+                              round the two ends of the open connection; route: along the route
+                              the connection takes with the other nets' unlocked copper off the
+                              board (one more routing run per connection); both: route, then
+                              ends
+          --repair-route-mm FLOAT ...
+                              Repair, --repair-select route or both: distances from that route,
+                              tried in turn (default 0.2,1)
           --rescue-mode TEXT:{warm,fresh,both}
                               How the rescue routes again with relax: warm (from the plain
                               run's routes), fresh (from nothing) or both (warm, then fresh
@@ -379,6 +419,20 @@ OPTIONS:
           --layer-diag-pen TEXT ...
                               Extra cost (pitches per step) of 45-degree steps, as
                               LAYER=PITCHES entries or one value for every layer, e.g. F.Cu=0.3
+          --fit-rules         Relax the rules the board's own pads and existing tracks already
+                              break (edge and hole clearance, clearance, minimum width, annular
+                              ring) to what that copper has, and say so; the output then breaks
+                              the stated rules there too (doc 20 §2.8)
+          --fit-rules-from TEXT:FILE
+                              Fit the rules to this board instead (an earlier layout of the
+                              same board): as --fit-rules, and each net class's track width and
+                              via also come down to what its tracks there use
+          --fit-clearance-floor FLOAT:FLOAT in [0 - 10]
+                              With a rule fit: no clearance is fitted below this, mm (default
+                              0.09)
+          --fit-edge-floor FLOAT:FLOAT in [0 - 10]
+                              With a rule fit: the copper-to-edge clearance is not fitted below
+                              this, mm (default 0)
           --no-fill-planes    Leave zones that have no fill unfilled while routing (default:
                               fill them in memory and route with --soft-zones, so plane nets
                               drop vias into their planes)
@@ -389,6 +443,25 @@ OPTIONS:
           --copper-layers INT:INT in [2 - 32]
                               Route with this many copper layers (even): inner layers are
                               added, or empty ones removed, in the output too
+          --finish            Rungs towards a complete board, each on top of the one before
+                              (what is routed stays): the run as given; then the open
+                              connections with the rules fitted to the board's own copper
+                              (--fit-rules, or --fit-rules-from when given) and repair windows;
+                              then one rung per --finish-layers entry. Stops at the first rung
+                              with nothing open; the summary's "finish" lists what each rung
+                              relaxed (doc 20 §2.12)
+          --finish-chains     With --finish: a rung before the added layers, and one after the
+                              last, that lifts the nets in the way of each open connection and
+                              routes them again (rip-up chains, as tracemaker chains --apply);
+                              kept when it leaves fewer open
+          --finish-fresh      With --finish: a rung after the fitted rules that routes the
+                              board as given with the fitted rules from the start, kept when it
+                              leaves fewer open
+          --finish-masks      With --finish: a rung after the fitted rules where pad
+                              solder-mask openings no longer keep tracks out (--soft-pad-masks)
+          --finish-layers INT ...
+                              With --finish: later rungs that add this many copper layers to
+                              the board's count (e.g. 2,4); none by default
           --try-layers INT ...
                               Layer-count advisor: route with each count (e.g. 2,4,6), fewest
                               first, stop at the first that completes and write that board; the
@@ -444,6 +517,10 @@ OPTIONS:
                               the nets found by --critical-auto follow in their own tiers
           --critical-auto     Critical nets from the component rules' roles (clock, crystal,
                               USB, Ethernet, PCIe, DDR ...) and from differential pairs
+          --no-critical-audit{false}
+                              No reference-return audit of the nets --critical-auto would find;
+                              by default they are audited after the route, report only, on a
+                              board with a plane (doc 05 §81)
           --critical-first    Route the critical nets before all others, tier by tier (clocks
                               and crystals, differential links, memory buses); --first-nets
                               stay in front
@@ -518,6 +595,18 @@ OPTIONS:
                               class width back up to it where there is room, and nets with a
                               target (--widen-net, or a width the component rules computed)
                               towards the target (doc 05 §39)
+          --power-width FLOAT:FLOAT in [0 - 20]
+                              Route supply nets (GND*, VCC*, VDD*, VBUS*, VIN*, +..., 3V3, ...)
+                              at this width (mm) where it fits, necked to their pads, and every
+                              net with a --widen-net or component-rule target at that target;
+                              the rest of a net falls back to its class width, then
+                              --widen-power tops up (doc 05 §79). 0 = off
+          --octilinear        After routing: replace new tracks that run off the eight
+                              directions by doglegs of two tracks on them where the exact check
+                              allows and no corner turns acute (doc 05 §80)
+          --octilinear-min-leg FLOAT:FLOAT in [0 - 20]
+                              With --octilinear: the shortest leg a dogleg may have, in track
+                              widths (default 0.5; 0 = any)
           --widen-net TEXT ...
                               With --widen-power: target width for nets as PATTERN=WIDTH_MM,
                               e.g. '+5V=0.8' or 'VBUS*=1' (repeatable)
@@ -877,6 +966,65 @@ OPTIONS:
                               and routes soft)
 ```
 
+### `tracemaker chains`
+
+```text
+How deep a rip-up chain each open connection of a routed board needs: the nets
+to lift for it, and whether they route again (a measurement; doc 20 §2.9)
+
+
+tracemaker chains [OPTIONS] board
+
+
+POSITIONALS:
+  board TEXT:FILE REQUIRED    A routed board
+
+OPTIONS:
+  -h,     --help              Print this help message and exit
+          --json TEXT         Write the measurement as JSON
+          --rules-from TEXT:FILE
+                              Read the design rules beside this board instead
+          --baseline-work INT Work of the run on the board as it is (default 10 M)
+          --work INT          Work of each run on a changed copy (default 2 M)
+          --max-depth INT:INT in [1 - 16]
+                              Chains deeper than this are given up (default 4)
+          --max-nets INT:INT in [1 - 1000]
+                              Chains that lift more nets than this are given up (default 32)
+          --rip-mm FLOAT:FLOAT in [0 - 100]
+                              A blocking net's copper is lifted within this distance of the new
+                              route, mm (default 1; 0 = the whole net)
+          --apply TEXT        Put the chains that close on the board, one open connection after
+                              the other, and write it here (only when fewer connections are
+                              open than on the input)
+          --threads INT:INT in [1 - 256]
+                              Open connections measured at once (the result does not depend on
+                              it; default 8)
+          --seed UINT         Router seed (default 1)
+          --soft-zones        Zone fills do not block other nets (as route --soft-zones)
+          --no-fill-planes{false}
+                              Do not fill zones that have no fill
+```
+
+### `tracemaker fit-rules`
+
+```text
+Rules a board's own copper breaks, and the values route --fit-rules would relax
+them to (read-only; doc 20 §2.8)
+
+
+tracemaker fit-rules [OPTIONS] board
+
+
+POSITIONALS:
+  board TEXT:FILE REQUIRED    A board (its project files supply the rules)
+
+OPTIONS:
+  -h,     --help              Print this help message and exit
+          --from TEXT:FILE    Fit to this board's copper instead (an earlier layout of the same
+                              board)
+          --json TEXT         Write the fit as JSON
+```
+
 ### `tracemaker cuts`
 
 ```text
@@ -1017,6 +1165,8 @@ OPTIONS:
   -h,     --help              Print this help message and exit
   -o,     --output TEXT       Output .kicad_pcb
           --config TEXT       Options file to start from (if it exists) and to save to
+          --jobs              Open on the jobs screen: this user's route runs, what each has
+                              left, its options and what to change on a rerun
 ```
 
 ## `tracemaker-place`
@@ -1036,7 +1186,7 @@ OPTIONS:
   -h,     --help              Print this help message and exit
   -o,     --output TEXT REQUIRED
                               Output .kicad_pcb
-          --mode TEXT:{full,refine,auto,routable,eco}
+          --mode TEXT:{full,refine,auto,routable,eco,closure}
                               full (place from scratch) or refine (improve the current
                               placement)
           --time FLOAT        Wall-time stop for the annealer, seconds (0 = none; budgets are
@@ -1049,6 +1199,8 @@ OPTIONS:
                               Cost of one airwire crossing in mm of signal HPWL
           --courtyard-clearance-mm FLOAT
                               Override the courtyard clearance (default: rules, else 0.25 mm)
+          --hull-courtyards   Model each courtyard as the convex hull of its graphics (before
+                              M24) instead of its outlines as KiCad builds them
           --move-connectors   Also move connectors that touch the board edge
           --scratch           The input has no placement (parts piled or beside the board, as
                               after importing a schematic): input positions of movable parts
@@ -1090,7 +1242,7 @@ OPTIONS:
                               disable rules, assert/deny categories, set parameters
           --tidy              full/refine/auto: after placing, snap parts to a grid, align
                               nearly aligned parts exactly and turn clusters of two-pad
-                              passives to one axis; only exactly legal moves (doc 04 §11)
+                              passives to one axis; only exactly legal moves (doc 04 §13)
           --tidy-grid FLOAT:NONNEGATIVE
                               With --tidy: grid for footprint origins, mm (0 = no snap)
           --tidy-align FLOAT:NONNEGATIVE
@@ -1142,8 +1294,28 @@ OPTIONS:
                               routable/eco: placement advice file (JSON: seeds = proposed
                               placements, eco = proposed moves; doc 17 stage 4), each kept only
                               if it routes more
-          --loop-time FLOAT   routable: wall-time stop in seconds; checked between seeds and
-                              routes, keeps the best placement so far (0 = none)
+          --closure-routes INT
+                              closure: trial placements routed at most (doc 04 §11)
+          --closure-keep-overlaps
+                              closure: a part that overlaps others in the input may move if it
+                              then overlaps only those parts (no new pair; M24)
+          --closure-stall INT closure: trials without improvement before a radical one
+                              (re-place around the failures or the whole board)
+          --closure-judge TEXT:{route,portfolio}
+                              closure: what routes each trial: route = `tracemaker route --work
+                              <--route-check> --no-kb` (the product route; default), portfolio
+                              = the in-memory portfolio check of routable/eco
+          --closure-router TEXT
+                              closure: the tracemaker binary for the route judge (default:
+                              beside tracemaker-place)
+          --closure-route-args TEXT
+                              closure: extra `tracemaker route` options for the route judge
+                              (one string)
+          --closure-learn TEXT
+                              closure: learned prior of the move-type bandit (JSON); read
+                              before the run if it exists, updated after it
+          --loop-time FLOAT   routable/closure: wall-time stop in seconds; checked between
+                              seeds and routes, keeps the best placement so far (0 = none)
 ```
 
 ## `tracemaker-view`

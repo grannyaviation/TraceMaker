@@ -11,6 +11,8 @@ code: []
 > **Update (2026-10-24): D3, the run report, was built (§9, D136).**
 > **Update (2026-10-27): C3, pours and the layer-count advisor, was built (§10, D138).**
 > **Update (2026-11-08): A3, the Kookabus boards, is a private fixture set (§19, D176); §7's open question is answered.**
+> **Update (2026-11-13): group E, features for a finished and usable KiCad board, researched after M16-M22 (§20, D183).**
+> **Update (2026-11-17): group F, a reserved BGA fanout for the srj20 boards that never finish, from looking at where they stay open (§21, D191, M26).**
 > **Status (2026-10-15): adopted as the roadmap's M17–M21 on the owner's answers in §7 (decision D118). Nothing here is built.** The
 > candidates keep the numbers they have in §4; §5 is the order that the answers gave. This note changes no code. Evidence tags: **[R]** checked in this repository (file or doc named), **[W]** from a web source (vendor
 > claims are marked as self-reported), **[A]** my estimate or assumption.
@@ -399,4 +401,182 @@ At 3 M work with `--refill`, 1 of 6 boards is clean (Kookabus-03) and completion
 DRC-clean designer layouts; `--si-rules` changes almost nothing and `--diff-pairs` costs completion on three boards (Kookabus-06's sense
 pairs coupled 95.9 %, the designer's 42.6 %). What these boards need is completion (M22), not high speed. The one real high-speed Kookabus
 design, the CSI-2 vision board Kookabus-05, has no layout yet; it is the board to revisit B1/B2 on.
+
+## 20. Group E: from routed to finished and usable (research, 2026-11-13, D183)
+
+Asked for after the roadmap's workable items were done: which new features help a KiCad user end with a board that is fully routed **and**
+useful. Two sources, read the same day. **[R]** this repository's records: the 2026-11-13 tier runs (`bench/records/m17` §5), M22 and doc
+20, the closure loop (`bench/records/closure`), the plugin and its docs. **[W]** user threads (KiCad forum, EEVblog, Hacker News, Hackaday
+comments, one r/KiCad post through a mirror: anecdotal) and tool pages, mostly vendors describing themselves (self-reported).
+
+### 20.1 What the evidence says
+
+- **Completion is a search-throughput problem, not a placement or rule problem [R].** Of 740 pins open on the eleven boards the 120 s tier
+  run left open, 735 are classed *congested* (more search or more layers), 5 *neck_down*, none walled in (`why_open` in each
+  `*.route.json`). M22 found every repair within a few connections of the base given about 10 % more work (§18). Nothing new to propose
+  here beyond what §18 already says: more search per second.
+- **A routed board is not yet a usable one [R].**
+  - **Power at signal width.** robomezzi's power was routed at 0.25 mm where its designer used 0.6 to 2.5 mm, and the closure loop's
+    safety check passed only with the designer's widths (`bench/records/closure`). `--widen-power` (doc 05 §39.1, D092) widens *after*
+    routing where room is left, so it cannot get back a channel that signals have already taken. It is off by default, and it has no
+    target unless one is stated.
+  - **Style.** Tier B has 2,472 off-angle segments against the references' 853 (`txn-base-tierB/report.md`).
+  - **Stale fills.** The written board keeps its old zone fills: the user refills (B) before DRC, and with the plugin's refill that is a
+    second undo step (`kicad_plugin/README.md`).
+- **The plugin is configured by environment variables before KiCad starts and reports to stdout [R]** (`kicad_plugin/tracemaker_route.py`).
+  There is no dialog, no saved per-project setting, and no report the user is shown.
+- **What users ask for, in order of how often it came up [W]:**
+  1. less cleanup than routing by hand;
+  2. routing inside KiCad, with control;
+  3. route this net or region, keeping the rest;
+  4. respect power and pours;
+  5. DRC-clean output;
+  6. constraints from the design's intent, not typed in;
+  7. "routed is not works": return paths, IR drop, decoupling.
+
+  Freerouting 2.5 (October 2026, self-reported 75 % clean on PCBench) now has a KiCad 10 IPC mode, pour awareness and an MCP server.
+  Quilter generates power pours and shows IR drop. Flux sizes power traces from current. DeepPCB and VelaTrace check each route with DRC.
+
+### 20.2 Candidates, in the order to build them
+
+| # | Feature | Evidence | Size | Gate |
+|---|---|---|---|---|
+| E1 | **Power nets wide from the start.** Supply nets (from component rules and net names) get a target width (stated, IPC-2221 from a stated current, or a default) and are routed at it, necked down to the class width only where the wide track does not fit; `--widen-power` then tops up | robomezzi 0.25 against 0.6-2.5 mm; `--widen-power` ran with no loss on 30 quick boards but only widens where room is left [R]; user point 4 [W] | M | On boards whose designer drew power wider than the class width: length of power copper at its target width up, with completion and clean count equal at equal work (KiCad-judged) |
+| E2 | **The plugin as a KiCad tool:** settings saved per project (a `<project>.tracemaker.json` the plugin reads; no environment variables needed), zones refilled in the same commit as the routes (one undo), and the run report written next to the board and opened in a browser | §20.1 plugin [R]; user points 2, 5 [W] | S-M | In the GUI round trip: one undo removes routes and refill; the settings file changes the run; the report opens |
+| E3 | **Fewer off-angle segments:** a cleanup pass that replaces off-angle and short jogs with 0/45/90 runs where the exact check allows | 2,472 against 853 [R]; user point 1 [W] | M | Off-angle segments down by a third on tiers A-B at no loss of routed connections or added DRC errors |
+| E4 | **Return-path check in every run report:** the reference-return audit exists (doc 05 §42, issue #7: voids, splits and layer changes, measured), but it analyses only nets that are named. The open part is choosing the nets automatically (clocks, buses, pairs, component-rule high-speed nets) and putting the result in the run report | user point 7 [W]; doc 05 §42 analyses nothing by default [R] (the first draft of this row missed §42) | S | In the report of every planes-set board; no flag on boards whose audit is clean |
+| E6 | **A time limit that means the whole run** (found while building E2): `--time` is given again to each relax rescue pass (D160, D163), so a board left open takes about three times what the user set (plugin, `--time 60`: 325 s). A total budget split between the plain run and the rescue, or the plugin saying how long it may take | `bench/records/m17` §5, `bench/records/m23-e2` [R] | S | The plugin's run ends within its stated time, with completion at equal time no worse than now |
+| E5 | **Throughput** (the §18 conclusion): profile the 120 s runs of the eleven open boards and cut the cost per expansion | §20.1 completion [R] | L | More routed at equal wall time on the open boards, results byte-identical at equal work |
+
+Not proposed: IR-drop simulation (a pour-resistance estimate could follow E1, after E4); fab and assembly checks (JLCPCB rule sets exist,
+D146; CPL/BOM export belongs to KiCad plugins that already do it); a learned router (§6).
+
+**E1 built (2026-11-13, D184, doc 05 §79).** `--power-width MM`, off by default. On 30 boards whose designers drew power wide, supply copper
+at ≥ 0.5 mm goes from 20 % to 94 % (the designers: 84 %), with 21 clean boards before and after, no error added, and −2 of 4,038 connections
+(`bench/records/m23-e1`). E2 makes it a plugin setting.
+
+**E2 built (2026-11-13, D185).** Both KiCad actions read a per-project `tracemaker.json` (environment variables still win). The plugin's
+defaults route power at 0.5 mm and open the run report in the browser. In KiCad 10.0.6, one undo still removes the routes, and a refill
+cannot join that step: called inside the open commit it is still its own step (`bench/records/m23-e2`). E6 was added because of what this
+run showed.
+
+**E3 built (2026-11-13, D187, doc 05 §80).** `--octilinear` splits off-angle tracks into 0/45/90° doglegs where the exact check allows. On
+tiers A-B, off-angle segments fall by 39 % (3,659 → 2,245) with routed, clean and DRC errors unchanged: the gate is met with legs down to half a
+track width. Off in the engine, on in the plugin (`bench/records/m23-e3`).
+
+**E4 built (2026-11-13, D188, doc 05 §81).** On a board with a plane, the nets `--critical-auto` would find are audited after every route,
+report only (the copper is byte-identical), and the run report flags only a return-path fault. On the planes set every board's report has the
+section: 2 boards flagged, 2 clean, and 4 with no critical net (`bench/records/m23-e4`).
+
+**E6 built (2026-11-13, D186, doc 05 §82).** `--time-total T` is one limit for the run, with the plain run getting 0.75 of it; the plugin
+uses `--time-total 120`. At equal wall time it routed 111 more of 16,935 connections than the per-stage limit. The gate is met in part: the
+run ends near its stated time (median 124 s for 120 s) and no longer at three times it, but the relax pass's legalising stage can still overrun,
+by up to 28 s on these boards (`bench/records/m23-e6`). That run shared an overloaded machine; on a quiet one the 33 boards end at a
+median of 123 s and at most 134 s (`bench/records/m23-e5`).
+
+**E5, first step (2026-11-13, D189, doc 05 §83).** More search does route more: 8× the work leaves 41 % fewer connections open on the 33
+failing boards. The CPU field now skips rows that cannot change: field cells cost half as much (25-41 ns instead of 53-79), and runs are
+3-27 % faster with byte-identical results. At equal wall time the gain is below the noise (+13 and −18 of 16,935), so the gate is not met.
+What is left: the search loop, the routed-copper checks and the fixed-copper codes, each under a sixth of the time, and none with a single
+large cost.
+
+## 21. Group F: the srj20 boards that never finish (2026-11-17, D191, M26)
+
+After the ramp campaigns of 2026-11-15 to 11-17 (`bench/records/srj20-ramp-2026-11`), 189 of the 200 srj20 boards have been routed clean at
+least once. Eleven never have: 152, 040 and 070 at 2 open, 120 at 5, 064 at 8, 176 at 9, 008, 144 and 200 at 14, 088 at 17, 032 at 18 (105
+open connections in all). The campaigns on the 15 boards that had never finished tried warm restarts from the best boards, looser starting
+clearances, new seeds, large neighbourhood search on the open pins, island slack, a fresh ramp, routing the always-open connections first,
+and per-layer direction penalties. Four boards became clean (128, 103, 072, 096) and 070 went from 3 open to 2. The rest are fixed points. Re-routing a
+board that is already legal at the real rules almost never changes its open count.
+
+### 21.1 What the pictures show
+
+Each open connection of each board's best result was drawn and measured (`images/` in the record; the page of close-ups was published):
+
+- **No room for the via.** 95 of the 105 open balls have none of their four dog-bone via sites free: another net's track or via is closer
+  to the site than via radius plus clearance.
+- **Vias everywhere but on the sites.** The best boards have 300-360 vias, 3-4 per connection, and 60-80 inside the BGA, of which only 1-9 sit
+  on a dog-bone site. The rest cut both the row and column lanes under the package, so no straight run under the BGA is left.
+- **Outer balls boxed in from outside.** 38 of the 105 are on the outer ring, closed off by vias of inner balls placed just outside the
+  package.
+- **Long, crossing connections.** The open connections run 9-21 mm, mostly to the opposite side of the board. The number of straight-line
+  crossings between connections ranks the eleven boards 1-9, 11 and 16 of 200 (median 1,242, against 171 for the boards that were always
+  clean).
+
+The escape plan (§12 of doc 05) already reserves a dog-bone site per inner ball (version 1, in two of the eight portfolio variants) or plans them
+by min-cost flow (version 2, `--escape-flow`, opt-in). But in negotiated searches a corridor only costs other nets 2× to cross. It is released
+when its pin connects, and the relax and ramp stages re-route through it, so in the final boards the sites belong to other nets. A
+stronger direction penalty per layer made things worse on every board tried: 040 9 against the control's 6, 152 6 and 5 against 4, 070 6 and 7
+against 5. It is the fanout's via sites that need protecting, not the layer directions.
+
+### 21.2 Candidates, in the order to build them
+
+| # | Feature | Evidence | Size | Gate |
+|---|---|---|---|---|
+| F1 | **Find where the sites are lost.** Per board and stage (escape plan, first route, negotiated rounds, relax legaliser, each ramp step), log which net's copper takes each dog-bone site of a ball that ends open, and whether that ball had a reservation | §21.1: the plan exists but the sites end up taken [R] | S | A table for the eleven boards naming the stage and the kind of search that took each lost site |
+| F2 | **A site stays reserved until its ball connects.** Each used ball gets its dog-bone site from the version-2 site flow (step 2 only, without the long channel corridors that lost on logicbone). Other nets' vias may not take it in any search, including negotiated rounds, the relax legaliser and the ramp; their tracks may cross the site only on the far layer. The site is released only when the ball connects, and reserved again if that connection is ripped up | 95 of 105 open balls have no free site [R] | M | On the eleven boards: open connections down by half at the srj20-never budget, with ≥ 3 of them clean. No srj20 board that is clean at the standard budget lost |
+| F3 | **A via-free band round the package.** Outside the array, a band of `--fanout-band` mm (about 1 mm; to be measured) in which only the outer two rings' nets may place vias | 38 of 105 open balls are outer-ring balls boxed in by inner balls' vias [R] | S | Outer-ring open balls on the eleven boards down by two-thirds, no clean board lost |
+| F4 | **Move a blocking via.** Repair for a ball whose four sites are all taken: shift each blocking via of another net by up to 1 mm along its own tracks (re-joining both sides), check it exactly, then route the ball. Commit only if the routed count goes up (rule 4) | sample152 bga_conn_061: three other nets' vias sit against the BGA's west edge; 0.5 mm further out frees its site [R] | M | Closes at least one of the 2-open boards (152, 040, 070). Never commits a worse board |
+| F5 | **Fewer vias per connection.** Measure vias per connection, then make a via on a breakout board dearer, or cap layer changes per connection at two, so most connections use one via (the dog-bone) or two | 300-360 vias for 80-108 connections (3-4 each) [R] | S | Vias per connection on the eleven boards from 3-4 to under 2, with no more open than with F2 alone |
+| F6 | **Lanes under the package.** Plan straight row and column lanes on the far layer between the reserved via sites (version 2's step 3 grid) and give the long cross-board connections a cost bonus for using them, not a reservation | Six of 176's nine open, 10 of 008's 14, 11 of 088's 17 and 12 of 200's 14 cross to the opposite side [R] | M | Combined with F2 and F3: open cross-board connections down by half |
+| F7 | **Long, crossing connections first.** Order connections by length and crossing count once their sites are reserved. Routing the always-open nets first on its own gets those nets routed but leaves others open instead (040 12-15 against the control's 8, 152 8-17 against 7) | first-nets experiment [R]; a designer routes the long ones first | S | Better than F2 + F3 without it on the eleven boards |
+| F8 | **The best board includes the warm start.** `router.cpp` keeps `best_final` only from states reached at the real rules after the ramp, so an arm can return a worse board than it was given. Start `best_final` from the warm board when that board is legal | rule 4; seen in every warm-start campaign [R] | S | A test: a ramp from a warm start never returns fewer routes than the warm start |
+| F9 | **Tell the user when two layers will not do.** Add the crossing count per connection and the via-site occupancy to the run report and to the layer-count advisor (D138), so a board like 032 (1,431 crossings for 108 connections, 18 open) is flagged for a third layer | crossings rank the open boards 1-9, 11 and 16 of 200 [R] | S | The advisor flags the boards with the most crossings, and none of the boards that were always clean |
+
+**Order and gate.** F8 first (a correctness fix), then F1. F2 and F3 together are the core; F4-F7 are measured on top of them. The milestone's
+gate: on the eleven boards, at the srj20-never recipe (6 arms, 1 h), at least 3 clean and at most 50 open connections in all (from 105).
+On the full srj20 set at the standard budget, no board that was clean is lost. With the options off, `quick` and `mid` are byte-identical.
+Tune on the boards numbered 1-100 (008, 032, 040, 064, 070, 088) and report on all eleven (doc 16 §1's held-out rule).
+
+**F8 built (2026-11-17, doc 05 §84).** A warm start is scored under the board's rules before the ramp and returned if the run ends worse.
+On srj20 sample040 the same lossy ramp went from 16 open (the old binary) to 2 (the warm start's count). The default route is unchanged
+(`bench/records/m26`).
+
+**F1, F2, F3 and F5 measured (2026-11-17).** No srj20 run had reserved a site: the breakout portfolio never sets the escape plan. Of the
+420 dog-bone sites of the open balls, 12 are free; tracks take most of them (F.Cu 87 %, B.Cu 85 %), vias inside the package 26 % and vias
+outside it 6 %, and no blocking via is another ball's own dog-bone via. From nothing on 152, 070 and 040 (3300 s, 16 variants), the control
+left 7, 7 and 6 open. Hard reservations lost on every board (`--escape-plan` 8, 9, 9; `--escape-flow` 9, 12, 14), and so did guidance
+(`--pin-via-pen 2` 8, 9, 9; the same over 1.5 mm 7, 8, 12; `--via-cost-mm 6` 7, 9, 14). Warm from the 2-open boards, every arm (escape plan,
+flow, pin rescue, end game, via cost) ended at 2 open. F2 and F3 are dropped as specified; F5 as a dearer via is dropped. The records are in
+`bench/records/m26`.
+
+**F4, F6, F7 and F9 (2026-11-17).** F4: none of the 420 sites is blocked by vias alone. `--via-shove`, which moves a via with the tracks
+that end at it, tried 427 moves on the three 2-open boards and kept none. F7 (`--order 4`, crossings first, and `--order-all`, doc 05
+§85) and F6 (`--package-lanes`, doc 05 §86) were built as options. From nothing they left 7-13 and 7-16 open against the control's 6-7, so
+both stay off. F9 (doc 05 §87) is adopted: every summary has `line_crossings`. At ≥ 11.5 crossings per connection on two layers, the
+advice suggests more layers, which flags the eight hardest srj20 boards and none that has ever been routed clean. With the options off,
+`quick` and `mid` are byte-identical.
+
+**Outcome.** The gate is not met. Every way tried of imposing a designer's structure, hard or as a cost (reserved sites, a via-free band,
+dearer vias, lanes, one order, layer directions in the srj20 record), left more open than the router's unconstrained portfolio at the same
+budget. The open connections are lost to board-wide congestion of tracks, not to any one via or ordering choice. What helped on these boards
+was budget and diversity: more variants in parallel, seeds, warm starts and the ramp. F8 keeps those gains, and F9 tells the user when two
+layers are unlikely to do. The structure a designer imposes may still pay off as a complete fan-out, routed first and then kept, instead of
+as a bias inside the negotiated search. That is a different milestone (a fan-out stage with its own rip-up rules), not built here. Measured afterwards as a fixed dog-bone fan-out written into the board before routing (`bench/records/m26/fanout`): 12-20 open
+against the control's 6-7 on the same three boards, so a kept fan-out does not help either.
+
+## 22. Group G: boards that never complete, by cause (2026-11-19, D194, M27)
+
+Asked on 2026-11-19: some boards never reach 100 %; rules may be relaxed and compute spent; what is the cause and what can be done?
+The work and its numbers are in doc 20 §1.1 and §2.8-§2.10 and in `bench/records/oracle-2026-11`. In short:
+
+- **G1, the designer oracle (done).** The router is given the designer's finished layout with some nets removed. On ten boards it
+  puts its own open nets back (search); on ten it cannot put back the designer's own nets (modelling).
+- **G2, the rule fit (done, opt-in, D194).** `route --fit-rules` relaxes what the board's own copper already breaks: mask openings
+  that already expose another net's pad, minimums, and with `--fit-rules-from` the class values of an earlier layout. 33 boards from
+  nothing: 890 → 771 open and 3 → 6 complete; 734 and 8 with the designer's layout. Six boards complete for the first time.
+- **G3, the chain measurement (done).** `tracemaker chains`: 141 of 261 open connections route on no board; of the 120 with
+  blockers, 62 are kept out by one net and 41 close, 17 of them by routing the connection and its blockers together.
+- **G4, a joint re-route as a router step (done, gate not met; D195, doc 20 §2.11).** Built into the repair stage
+  (`--repair-select route|both`, `--repair-focus`, `--repair-variants`). After a 20 M run it closes 30 to 47 of 887 open connections and
+  completes no board; three times the budget closes 159. Not a default step; used inside G7.
+- **G5, escapes with no slack (open).** sizif's QFN supply pins leave only on the pad's centre line; the lattice misses it.
+- **G6, an exact model for ball grids (open, doc 20 §2.10).** Chains close nothing on srj20's 152, 040 and 070.
+- **G7, the fit in the ladder (done as an option; D196, D197, doc 20 §2.12 and §2.13).** `route --finish`: each rung routes only what
+  is open, on top of the rung before: fitted rules with repair, then pad mask openings (`--finish-masks`), then layers
+  (`--finish-layers`). On the 33 boards rung 2 takes 890 open to 597 and 7 complete; with layers 10 (Aleste 250 → 0); the best arm per
+  board completes 16 of 33. Not in the default route.
+- **G8, what the ladder leaves (open).** Pins walled in by an earlier rung's copper (d20: 129 open, layers change nothing); boards one
+  or two short where a repair window lays the neighbour's track back the same way; the from-nothing order as a rung (PCIE, OtterPill);
+  the focused repair on all 33 boards and the ladder on the 60 M run, which were stopped unfinished.
 
