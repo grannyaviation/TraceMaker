@@ -759,7 +759,7 @@ int Obstacles::physical_state(const Shape& s, drc::ItemKind kind, model::NetId n
     if (soft_item(it) || own_net_contact(kind, it, net)) return;  // soft fills are refilled after routing
     const Coord req = re_->physical_clearance(probe, it, layer);
     if (req <= 0 || !item_closer(s, it, req)) return;
-    if (is_routed && soft) {
+    if (is_routed && soft && rippable(it.owner)) {
       state = 1;
       if (owners) owners->push_back(it.owner);
     } else {

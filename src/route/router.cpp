@@ -200,7 +200,7 @@ struct Router::Impl {
   bool soft = false;                 // current search may cross routed copper
   // Persistent fixed-obstacle caches per net class (codes from Obstacles::fixed_code), lattice-indexed.
   struct ClassCache {
-    LazyCodes margin, tight, via;  // INT32_MIN = not computed yet (allocated in chunks as cells are reached)
+    LazyCodes margin, tight, via, via_tight;  // INT32_MIN = not computed yet (allocated in chunks as cells are reached)
     model::NetId rep = 0;
     bool prefilled = false;
     std::uint64_t used = 0;  // when it was last switched to (cache_tick), for eviction
@@ -338,6 +338,8 @@ struct Router::Impl {
   Coord neck_reach = 0, neck_wa = 0, neck_wb = 0;
   Point neck_pa, neck_pb;
   bool force_escapes = false; // escalation rung: off-lattice escapes even when the pad has lattice exits
+  bool strict_pass = false;   // Pass 0 open-search mode (keeps lattice margin until escalation/Pass 1+)
+  int cur_pass = 0;           // active pass index inside Impl::run()
   Coord class_width(NetId net) const { return std::max(netclass(net).track_width, rules.minimums.track_width); }
   Coord track_width(NetId net) const { return width_override > 0 ? width_override : class_width(net); }
   // Narrowest legal width to fall back to: the board minimum (KiCad's track_width rule), but not below 0.15 mm
@@ -478,6 +480,7 @@ struct Router::Impl {
       it->second.margin.release();
       it->second.tight.release();
       it->second.via.release();
+      it->second.via_tight.release();
       it = caches.erase(it);
     }
     cc_net = -1;  // cache_for's last lookup may be gone
@@ -1069,6 +1072,7 @@ struct Router::Impl {
     const Coord stepl = std::max<Coord>(pitch / 2, 10'000);
     const bool saved_soft = soft;
     soft = false;
+    const Obstacles::ScopedUnrippable unrip_off(*obs, nullptr);
     for (int l = 0; l < nl; ++l) {
       if (!(p.copper & model::layer_bit(l)) || !layer_ok(net, l)) continue;
       for (int d = 0; d < 8; ++d) {
@@ -1135,9 +1139,11 @@ struct Router::Impl {
     auto& cc = caches[{class_names_seen ? &nc : nullptr, nc.clearance, nc.diff_pair_gap, nc.tuning_pair_gap, tw, via_diameter(net), via_drill(net)}];
     if (cc.margin.empty()) {
       const std::size_t n = static_cast<std::size_t>(nl) * static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+      const std::size_t nv = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
       cc.margin.init(n, &cache_bytes);
       cc.tight.init(n, &cache_bytes);
-      cc.via.init(static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny), &cache_bytes);
+      cc.via.init(nv, &cache_bytes);
+      cc.via_tight.init(nv, &cache_bytes);
       cc.rep = net;
     }
     cc.used = ++cache_tick;
@@ -1149,11 +1155,12 @@ struct Router::Impl {
     while (opt.class_cache_mb > 0 && static_cast<double>(cache_bytes) > cap) {
       ClassCache* oldest = nullptr;
       for (auto& [k, c] : caches)
-        if (&c != &cc && (c.margin.bytes() + c.tight.bytes() + c.via.bytes()) > 0 && (!oldest || c.used < oldest->used)) oldest = &c;
+        if (&c != &cc && (c.margin.bytes() + c.tight.bytes() + c.via.bytes() + c.via_tight.bytes()) > 0 && (!oldest || c.used < oldest->used)) oldest = &c;
       if (!oldest) break;
       oldest->margin.release();
       oldest->tight.release();
       oldest->via.release();
+      oldest->via_tight.release();
       oldest->prefilled = false;
       ++cache_evictions;
     }
@@ -1169,6 +1176,7 @@ struct Router::Impl {
     const Point p = at(gx, gy);
     if (!use_cache) {
       ++wc().fixed_checks;
+      const Obstacles::ScopedUnrippable unrip_off(*obs, nullptr);
       return obs->disk_state(p, layer, hw, net, 0, true) == 2;
     }
     auto& cc = cache_for(net, 2 * hw);
@@ -1194,8 +1202,10 @@ struct Router::Impl {
   }
 
   geom::Shape probe_disk;  // reused by point_state and via_cost_at
+  bool tight_ok() const { return !opt.rip_up || (soft && (force_escapes || via_override || cur_pass >= 2)); }
   // State of a lattice point for the current net: 0 free, 1 crosses routed copper (soft), 2 blocked,
-  // 3 legal only without the lattice margin ("tight").
+  // 3 legal only without the lattice margin against fixed copper/rules, 4 legal only without the lattice
+  // margin against routed copper.
   int point_state(int layer, int gx, int gy, NetId net, Coord hw) {
     if (!layer_ok(net, layer)) return 2;
     const Point p = at(gx, gy);
@@ -1204,9 +1214,28 @@ struct Router::Impl {
     if (rs == 2) return 2;
     if (!use_cache) {
       ++wc().fixed_checks;
-      int st = rs == 3 ? 2 : obs->disk_state(p, layer, hw, net, margin, soft);
-      if (st == 2 && obs->disk_state(p, layer, hw, net, 0, soft) != 2) st = 3;
-      return st;
+      if (!tight_ok()) {
+        int st = 0;
+        {
+          const Obstacles::ScopedUnrippable unrip_off(*obs, nullptr);
+          st = rs == 3 ? 2 : obs->disk_state(p, layer, hw, net, margin, true);
+          if (st == 2) {
+            if (obs->disk_state(p, layer, hw, net, 0, true) == 2) return 2;
+            st = 3;
+          }
+        }
+        probe_disk.set_point(p, hw + (st == 3 ? 0 : margin));
+        const int r = obs->routed_state(probe_disk, layer, net, drc::ItemKind::Track, soft, nullptr);
+        if (r == 2) return 2;
+        return r == 1 ? 1 : st;
+      }
+      const int st = rs == 3 ? 2 : obs->disk_state(p, layer, hw, net, margin, soft);
+      if (st == 0) return 0;
+      const int st0 = obs->disk_state(p, layer, hw, net, 0, soft);
+      if (st0 == 2) return 2;
+      if (st0 == 1) return 1;
+      probe_disk.set_point(p, hw + margin);
+      return obs->routed_state(probe_disk, layer, net, drc::ItemKind::Track, soft, nullptr) != 0 ? 4 : 3;
     }
     auto& cc = cache_for(net, 2 * hw);
     const std::size_t gi = (static_cast<std::size_t>(layer) * static_cast<std::size_t>(ny) + static_cast<std::size_t>(gy)) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(gx);
@@ -1224,10 +1253,15 @@ struct Router::Impl {
       st = 3;
     }
     if (near_r[gi] == 0) return st;
-    probe_disk.set_point(p, hw + (st == 3 ? 0 : margin));
-    const int r = obs->routed_state(probe_disk, layer, net, drc::ItemKind::Track, soft, nullptr);
-    if (r == 2) return 2;
-    return r == 1 ? 1 : st;
+    probe_disk.set_point(p, hw + (st == 3 && !tight_ok() ? 0 : margin));
+    int r = obs->routed_state(probe_disk, layer, net, drc::ItemKind::Track, soft, nullptr);
+    if (r == 0) return st;
+    if (tight_ok()) {
+      probe_disk.set_point(p, hw);
+      r = obs->routed_state(probe_disk, layer, net, drc::ItemKind::Track, soft, nullptr);
+      if (r == 0) return 4;  // legal without the lattice margin ("tight") against routed copper
+    }
+    return r;
   }
 
   // Extra cost of entering a cell: -1 blocked, 0 free, > 0 crossing routed copper (soft mode only).
@@ -1292,6 +1326,7 @@ struct Router::Impl {
     }
     if (st == 1) return soft_cost() + hc * 4;
     if (st == 3) return 3 * pitch + hc;
+    if (st == 4) return (soft ? 3 : 12) * pitch + hc;
     return hc;
   }
   std::int64_t via_cost_at(const Window& w, int cx, int cy, NetId net, Coord d, Coord drill) {
@@ -1301,11 +1336,18 @@ struct Router::Impl {
       vstamp[idx] = gen;
       const int gx = w.x0 + cx, gy = w.y0 + cy;
       const Point p = at(gx, gy);
+      // Prefer sites that clear neighbours with the lattice margin, falling back to exact (margin = 0) sites
+      // at a tight-via penalty so open channels are not crowded while tight pockets remain routable.
       const Coord margin = pitch * 71 / 100 + 1;
       int st;
       if (!use_cache) {
         ++wc().fixed_checks;
         st = obs->via_state(p, d, drill, net, margin, soft);
+        if (st != 0 && tight_ok()) {
+          const int st0 = obs->via_state(p, d, drill, net, 0, soft);
+          if (st0 == 0) st = 3;
+          else if (st == 2 && st0 == 1) st = 1;
+        }
       } else {
         auto& cc = cache_for(net);
         const std::size_t gi = static_cast<std::size_t>(gy) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(gx);
@@ -1314,15 +1356,42 @@ struct Router::Impl {
           ++wc().fixed_checks;
         }
         // Positional rules are judged on the via itself (vias sit exactly on lattice points), as via_state does.
-        st = code_ok(cc.via[gi], net) && !obs->via_disallowed(p, d, net, 0, nl - 1, model::ViaType::Through) ? 0 : 2;
-        if (st != 2) {
-          model::LayerMask near = 0;  // layers with routed copper nearby
-          for (int l = 0; l < nl; ++l)
-            if (near_r[(static_cast<std::size_t>(l) * static_cast<std::size_t>(ny) + static_cast<std::size_t>(gy)) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(gx)] != 0)
-              near |= model::layer_bit(l);
-          probe_disk.set_point(p, d / 2 + margin);
-          st = obs->routed_via_state(probe_disk, near, net, soft, drill / 2 + margin);
-          if (st != 2) st = std::max(st, obs->void_state(p, net, ~model::LayerMask{0}, false, soft, nullptr));  // --stack-through-pitch
+        if (obs->via_disallowed(p, d, net, 0, nl - 1, model::ViaType::Through)) {
+          st = 2;
+        } else {
+          st = 0;
+          if (!code_ok(cc.via[gi], net)) {
+            if (!tight_ok()) {
+              st = 2;
+            } else {
+              if (cc.via_tight[gi] == INT32_MIN) {
+                cc.via_tight[gi] = obs->fixed_via_code(p, d, drill, 0, cc.rep);
+                ++wc().fixed_checks;
+              }
+              st = code_ok(cc.via_tight[gi], net) ? 3 : 2;
+            }
+          }
+          if (st != 2) {
+            model::LayerMask near = 0;  // layers with routed copper nearby
+            for (int l = 0; l < nl; ++l)
+              if (near_r[(static_cast<std::size_t>(l) * static_cast<std::size_t>(ny) + static_cast<std::size_t>(gy)) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(gx)] != 0)
+                near |= model::layer_bit(l);
+            const Coord rm = st == 3 ? 0 : margin;
+            probe_disk.set_point(p, d / 2 + rm);
+            int r = obs->routed_via_state(probe_disk, near, net, soft, drill / 2 + rm);
+            if (st == 0 && r != 0 && tight_ok()) {
+              probe_disk.set_point(p, d / 2);
+              r = obs->routed_via_state(probe_disk, near, net, soft, drill / 2);
+              if (r == 0) st = 3;
+            }
+            if (r == 2) st = 2;
+            else if (r == 1) st = 1;
+            if (st != 2) {  // --stack-through-pitch
+              const int vs = obs->void_state(p, net, ~model::LayerMask{0}, false, soft, nullptr);
+              if (vs == 2) st = 2;
+              else if (vs == 1) st = 1;
+            }
+          }
         }
       }
       via_state[idx] = static_cast<std::uint8_t>(st);
@@ -1345,7 +1414,8 @@ struct Router::Impl {
       const std::int32_t r = pinvia[static_cast<std::size_t>(w.y0 + cy) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(w.x0 + cx)];
       if (r != 0 && r != static_cast<std::int32_t>(net)) extra += pin_via_cost;
     }
-    return extra + (via_state[idx] == 1 ? soft_cost() : 0);
+    const std::int64_t via_pen = via_state[idx] == 1 ? soft_cost() : via_state[idx] == 3 ? 12 * pitch : 0;
+    return extra + via_pen;
   }
 
   // A stack over [lo, lo + 2] at a window cell, as stack_state() with the lattice margin, once per search.
@@ -1528,6 +1598,7 @@ struct Router::Impl {
     const Coord stepl = std::max<Coord>(pitch / 2, 10'000);
     const bool saved_soft = soft;
     soft = false;
+    const Obstacles::ScopedUnrippable unrip_off(*obs, nullptr);
     if (vias_ok(net) && vd > 0)
       for (int l = 0; l < nl; ++l) {
         if (!(p.copper & model::layer_bit(l)) || !layer_ok(net, l)) continue;
@@ -1700,6 +1771,14 @@ struct Router::Impl {
             cc.via[vi] = obs->fixed_via_code(p, via_diameter(net), via_drill(net), vmargin, cc.rep);
             ++wc().fixed_checks;
           }
+          if (cc.via_tight[vi] == INT32_MIN) {
+            if (cc.via[vi] == Obstacles::kFree) {
+              cc.via_tight[vi] = Obstacles::kFree;
+            } else {
+              cc.via_tight[vi] = obs->fixed_via_code(p, via_diameter(net), via_drill(net), 0, cc.rep);
+              ++wc().fixed_checks;
+            }
+          }
           for (int l = 0; l < nl; ++l) {
             const std::size_t gi = (static_cast<std::size_t>(l) * static_cast<std::size_t>(ny) + static_cast<std::size_t>(gy)) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(gx);
             if (cc.tight[gi] == INT32_MIN) {
@@ -1728,9 +1807,10 @@ struct Router::Impl {
       }
     }
     if (!vias_ok(net)) std::fill(f_via.begin(), f_via.end(), std::uint8_t{0});
+    const auto& vvec = tight_ok() ? cc.via_tight : cc.via;
     for (int cy = 0; cy < w.h; ++cy)
       for (int cx = 0; cx < w.w; ++cx) {
-        const std::int32_t v = cc.via.get(static_cast<std::size_t>(w.y0 + cy) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(w.x0 + cx));
+        const std::int32_t v = vvec.get(static_cast<std::size_t>(w.y0 + cy) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(w.x0 + cx));
         if (v != INT32_MIN && !code_ok(v, net)) f_via[static_cast<std::size_t>(cy) * static_cast<std::size_t>(w.w) + static_cast<std::size_t>(cx)] = 0;
       }
     for (const auto& [l, ci] : dst.cells) {
@@ -2034,6 +2114,7 @@ struct Router::Impl {
       ~LaneScope() { on = false; }
     } lane_scope{lane_active};
     lane_active = lane_pen > 0 && !pkg_boxes.empty() && c.length >= mm_to_nm(opt.package_lanes_mm);
+    const Obstacles::ScopedUnrippable unrip_guard(*obs, soft && last_search_had_unrippable ? &unrippable_buf : nullptr);
     last_miss = Miss::None;
     reach_said_no = false;
     bool touched_edge = false;
@@ -2524,7 +2605,7 @@ struct Router::Impl {
         // Through via blocked: a micro via to the next layer from an outer one, or a blind or buried via spanning
         // only the layers between (dearer: costs more to make).
         const Point vp = at(w.x0 + cx, w.y0 + cy);
-        const Coord vm = pitch * 71 / 100 + 1;
+        const Coord vm = tight_ok() ? 0 : pitch * 71 / 100 + 1;
         for (int l2 = 0; l2 < nl; ++l2) {
           // A layer without tracks is a landing only where the via itself ends the connection (in a zone fill).
           if (l2 == l || (!layer_ok(net, l2) && !target(l2, ci)) || (stack_for(net) && stack_span(l, l2))) continue;
@@ -2626,6 +2707,7 @@ struct Router::Impl {
         store_probe(static_cast<int>(lc / cells), at(w.x0 + static_cast<int>(ci % w.w), w.y0 + static_cast<int>(ci / w.w)), std::move(corners));
       }
       if (std::getenv("TM_DEBUG_ENCLOSED") && last_miss == Miss::Enclosed && soft) {
+        const Obstacles::ScopedUnrippable unrip_off(*obs, nullptr);
         // Classify the rejected neighbours of every expanded cell (diagnostics).
         long fixed = 0, learned = 0, other = 0, startcells = static_cast<long>(src.cells.size());
         for (std::size_t lc = 0; lc < cells * static_cast<std::size_t>(nl); ++lc) {
@@ -3307,10 +3389,11 @@ struct Router::Impl {
     return false;
   }
 
-  // Via retry (D153, M22 item 5): a connection whose search stopped at its expansion cap is searched again at once, strictly, with a via at a
-  // quarter of its price and the layer that holds the most routed track at twice the cost per mm, so the route leaves the crowded layer
-  // through a via instead of looking for a way along it. Only cap misses: a proved enclosure or a miss at the window's edge does not
-  // depend on prices (m22-research). Layer costs only go up, so the octile and field heuristics stay lower bounds.
+  // Via retry (D153, M22 item 5): a connection whose strict search hit its expansion cap (or failed commit()'s exact check) is
+  // searched again at once, strictly, with a via at a quarter of its price and the layer that holds the most routed track at twice
+  // the cost per mm, so the route leaves the crowded layer through a via instead of looking for a way along it. Proved enclosures
+  // and exhausted windows do not depend on prices and are skipped (m22-research). Layer costs only go up, so the octile and field
+  // heuristics stay lower bounds.
   bool via_retry(int ci) {
     const auto& st = cs[static_cast<std::size_t>(ci)];
     if (nl < 2 || !opt.allow_vias || !vias_ok(st.c.net)) return false;
@@ -3381,7 +3464,6 @@ struct Router::Impl {
   long exp_ok = 0, exp_fail = 0, n_ok = 0, n_fail = 0;
   long xf_soft_conf = 0, xf_soft_wide = 0, xf_strict_conf = 0, xf_strict_wide = 0;  // failed-search expansions by kind
   std::string why, commit_why;
-  bool strict_pass = false;
   // Nogoods (design doc 06 §3.3): (connection, soft, window signature) attempts that already failed. The
   // signature hashes the routed copper inside the window, so any relevant change re-enables the attempt.
   std::unordered_map<std::uint64_t, std::uint8_t> nogoods;
@@ -3416,8 +3498,42 @@ struct Router::Impl {
   std::unordered_map<std::int64_t, Point> start_stub, target_stub;  // lattice point -> escape point (pad centre if none)
   std::unordered_map<std::int64_t, int> start_drop, target_drop;    // lattice point -> the pad's layer, when its stub is the via of a via drop
   std::unordered_set<std::int64_t> start_cu, target_cu;             // lattice points on the net's existing copper (no leg to the pad)
+  // Routed connections that `net` must not rip in a negotiated search (matching commit()'s victim rules):
+  // --first-nets (for non-first nets), buses (for non-bus nets), protected coupled pair halves, bundle lanes/tunnels,
+  // active transaction protections, and connections at the rip cap. Blocked during A* instead of failing at commit().
+  std::vector<std::uint8_t> unrippable_buf;
+  bool last_search_had_unrippable = false;
+  struct UnrippableInfo {
+    bool any = false;
+    std::uint64_t hash = 0;
+  };
+  UnrippableInfo fill_unrippable(NetId net) {
+    UnrippableInfo info;
+    const bool first_prot = !first_net_ids.empty() && !first_net_ids.count(net);
+    const bool bus_prot = !net_bus.empty() && !bus_net(net);
+    const bool bundle_prot = opt.bundle_escape || opt.package_tunnels;
+    const bool txn_prot = !txn_protect.empty();
+    unrippable_buf.assign(cs.size(), 0);
+    for (std::size_t v = 0; v < cs.size(); ++v) {
+      if (static_cast<int>(v) == current) continue;
+      const auto& st = cs[v];
+      if (!st.routed || st.items.empty()) continue;
+      const bool blocked = (first_prot && first_net_ids.count(st.c.net) > 0) || (bus_prot && bus_net(st.c.net)) ||
+                           (opt.protect_coupled && st.coupled) || (bundle_prot && st.bundle_lane) ||
+                           (txn_prot && v < txn_protect.size() && txn_protect[v] != 0) || st.rips >= rip_cap;
+      if (blocked) {
+        unrippable_buf[v] = 1;
+        info.any = true;
+        info.hash = splitmix64(info.hash ^ (static_cast<std::uint64_t>(v) + 1));
+      }
+    }
+    return info;
+  }
   bool search_and_commit(const Connection& c, bool soft_mode) {
     soft = soft_mode;
+    const long caller_cap = expansion_cap;
+    const UnrippableInfo unrip = soft_mode ? fill_unrippable(c.net) : UnrippableInfo{};
+    last_search_had_unrippable = unrip.any;
     // Skip an attempt that already failed in exactly this situation.
     const Point pa0 = b.pads[static_cast<std::size_t>(c.pad_a)].pos;
     const Point pb0 = c.pad_b >= 0 ? b.pads[static_cast<std::size_t>(c.pad_b)].pos : pa0;
@@ -3425,10 +3541,16 @@ struct Router::Impl {
     wb.add(pa0);
     wb.add(pb0);
     wb = wb.inflated(6'000'000 + c.length / 4);
-    const std::uint64_t ng = splitmix64(window_signature(wb) ^ (static_cast<std::uint64_t>(current) << 3) ^ (soft_mode ? 1u : 0u) ^
-                                        (force_escapes ? 2u : 0u) ^ (via_retry_on ? 8u : 0u) ^ (static_cast<std::uint64_t>(width_override) << 20) ^ (!conn_guide.empty() && current >= 0 && conn_guide[static_cast<std::size_t>(current)] >= 0 ? 4u : 0u));
+    const bool has_guide = !conn_guide.empty() && current >= 0 && conn_guide[static_cast<std::size_t>(current)] >= 0;
+    const std::uint64_t flags = (soft_mode ? 1ull : 0ull) | (force_escapes ? 2ull : 0ull) | (has_guide ? 4ull : 0ull) |
+                                (via_retry_on ? 8ull : 0ull) | (via_override ? 16ull : 0ull) | (bus_mode != 0 ? 32ull : 0ull) |
+                                (tight_ok() ? 64ull : 0ull);
+    std::uint64_t ng = splitmix64(window_signature(wb) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(current)) << 8) ^ flags);
+    if (unrip.any) ng = splitmix64(ng ^ unrip.hash);
+    if (width_override > 0) ng = splitmix64(ng ^ static_cast<std::uint64_t>(width_override));
     if (!bypass_nogoods && nogoods.count(ng)) {
       ++nogood_skips;
+      last_miss = Miss::None;
       why = "skipped: identical earlier attempt failed (nogood)";
       return false;
     }
@@ -3455,10 +3577,11 @@ struct Router::Impl {
       w.w = std::clamp(to_ix(gd_box.x1) + 1, 0, nx - 1) - w.x0 + 1;
       w.h = std::clamp(to_iy(gd_box.y1) + 1, 0, ny - 1) - w.y0 + 1;
       gd_hard = true;
+      const long saved_cap = expansion_cap;
       expansion_cap = std::max<long>(50'000, 4 * static_cast<long>(gd_cells.size()) / std::max(1, nl));
       std::vector<PathNode> gpath;
       const bool found = !out_of_budget() && search(c, w, gpath);
-      expansion_cap = 0;
+      expansion_cap = saved_cap;
       gd_hard = false;
       last_miss = Miss::None;
       if (found && commit(c, gpath)) ok = true;
@@ -3470,7 +3593,11 @@ struct Router::Impl {
     lp_on = false;
     if (gd_on) guide_clear();
     corr = nullptr;
-    if (!ok && !bypass_nogoods) nogoods[ng] = 1;
+    const bool capped_miss =
+        (caller_cap > 0 || (opt.neg_strict_cap > 0 && !soft && !strict_pass && phase == WorkPhase::Negotiation)) && last_miss != Miss::Enclosed;
+    if (!ok && !bypass_nogoods && !out_of_budget() && !capped_miss) {
+      nogoods[ng] = 1;
+    }
     return ok;
   }
 
@@ -3526,18 +3653,20 @@ struct Router::Impl {
         corr_hard = true;
         // Strict searches in a corridor are capped: successful ones average ~50k expansions on logicbone, and a
         // corridor blocked by other routes is negotiation's job, not worth flooding (doc 05 §13).
+        const long saved_cap = expansion_cap;
         if (!soft && opt.global_strict_corridor_only) expansion_cap = 200'000;
         const bool found = search(c, w, path);
-        expansion_cap = 0;
+        expansion_cap = saved_cap;
         corr_hard = false;
         if (found && commit(c, path)) {
           ++confined_ok;
           return true;
         }
+        const bool corr_budget = !found && last_miss == Miss::Budget;
         last_miss = Miss::None;  // an exhausted corridor says nothing about the pin being boxed in
         if (!soft && opt.global_strict_corridor_only) {
           why = "corridor blocked (left to negotiation)";
-          last_miss = Miss::Window;
+          last_miss = corr_budget ? Miss::Budget : Miss::Window;
           return false;
         }
       }
@@ -3578,12 +3707,15 @@ struct Router::Impl {
         // instead. A short reverse search detects that (an enclosed pocket exhausts within a few thousand
         // expansions) so the escalation ladder (escapes, neck-down) can run. If it finds a path, use it.
         if (attempt == 0 && c.pad_b >= 0) {
+          const Miss fwd_miss = last_miss;
           Connection r = c;
           std::swap(r.pad_a, r.pad_b);
           std::vector<PathNode> rp;
-          expansion_cap = 60'000;
+          const long saved_cap = expansion_cap;
+          const long eff_cap = search_cap();
+          expansion_cap = eff_cap > 0 ? std::min<long>(eff_cap, 60'000) : 60'000;
           const bool found = search(r, w, rp);
-          expansion_cap = 0;
+          expansion_cap = saved_cap;
           if (!found && last_miss == Miss::Enclosed) {
             ++res.enclosed;
             why = "boxed in (target)";
@@ -3591,7 +3723,7 @@ struct Router::Impl {
           }
           if (found && commit(r, rp)) return true;
           if (probe_hit) return false;
-          last_miss = Miss::Window;
+          last_miss = fwd_miss;
         }
         // --window-escalate (D156, M22 item 3): a search that ran into its window's edge on its last window gets one whole-board window.
         // The long detours that head away first (Aleste's /RAM/MA1, 25.4 mm apart, routed in 217.5 mm with 4 vias) fit no smaller one.
@@ -8192,8 +8324,9 @@ struct Router::Impl {
     }
     int run_best = -1, run_best_pass = 0;  // best routed count since this restart began, and the pass that set it
     for (int pass = 0; pass < opt.max_passes && !pending.empty() && !out_of_budget(); ++pass) {
+      cur_pass = pass;
       res.passes = pass + 1;
-      strict_pass = pass == 0 && opt.strict_first && !opt.warm;
+      strict_pass = pass == 0 && opt.strict_first && opt.rip_up && !opt.warm;
       if (opt.fanout_hold && !pad_stub.empty()) {
         if (strict_pass) place_holds();
         else drop_holds();
@@ -8251,6 +8384,7 @@ struct Router::Impl {
           if (ok) ++res.wide;
         }
         if (!ok) ok = search_and_commit(st.c, false);
+        const bool can_via_retry = !ok && (last_miss == Miss::Budget || why.starts_with("exact check"));
         std::string reason = why;
         // Escalation for pads boxed in by fixed copper: forced off-lattice escapes, then a neck-down to the
         // board's minimum track width (KiCad's track_width rule; the net-class width is only the default).
@@ -8274,7 +8408,7 @@ struct Router::Impl {
             if (!ok) reason += "; pin rescue failed";
           }
         }
-        if (!ok && opt.via_retry && last_miss == Miss::Budget) {
+        if (!ok && opt.via_retry && can_via_retry && !out_of_budget()) {
           ok = via_retry(ci);
           if (!ok) reason += "; via retry: " + why;
         }
@@ -8296,7 +8430,7 @@ struct Router::Impl {
             if (ok) ++res.necked;
             neck_off();
             force_escapes = false;
-            if (!ok && why.starts_with("boxed in")) {
+            if (!ok && why.starts_with("boxed in") && !last_search_had_unrippable) {
               st.dead = true;
               if (opt.sink) {
                 const int dp = why.find("target") != std::string::npos && st.c.pad_b >= 0 ? st.c.pad_b : st.c.pad_a;
@@ -8382,6 +8516,8 @@ struct Router::Impl {
         if (pass - run_best_pass >= opt.stall_passes) break;
       }
     }
+    strict_pass = false;
+    cur_pass = 0;
     drop_holds();
     if (res.routed > best_routed) {
       snapshot();

@@ -2,6 +2,7 @@
 #pragma once
 // Obstacle model for routing: every copper item, hole, board edge and keepout, with exact legality tests that
 // use the DRC's rule engine, so the router and the DRC can never disagree about what is legal.
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -148,21 +149,45 @@ class Obstacles {
   // Routed connections whose copper counts as fixed in soft queries (a state of 2, not 1): the completion LNS's protected
   // chain (--lns-protect). nullptr (the default): every routed connection is rippable.
   void set_hard_owners(const std::vector<std::uint8_t>* hard) const { hard_owners_ = hard; }
+  // Rippable in a soft query: routed, and in neither the hard set nor the unrippable mask (set_unrippable).
   bool rippable(int owner) const {
-    return owner >= 0 && !(hard_owners_ && static_cast<std::size_t>(owner) < hard_owners_->size() && (*hard_owners_)[static_cast<std::size_t>(owner)]);
+    const auto in = [owner](const std::vector<std::uint8_t>* m) { return m && static_cast<std::size_t>(owner) < m->size() && (*m)[static_cast<std::size_t>(owner)]; };
+    return owner >= 0 && !in(hard_owners_) && !in(unrippable_);
   }
-  // While one lives, the hard set is off. The router's fixed-copper caches (pin exits, via drops, learned blocks) keep their answers
+  // While one lives, the hard set and the unrippable mask are off. The router's fixed-copper caches (pin exits, via drops, learned blocks) keep their answers
   // for the whole run, and protected copper is routed copper that a rolled-back chain takes away again.
   class HardOff {
    public:
-    explicit HardOff(const Obstacles& o) : o_(o), saved_(o.hard_owners_) { o.hard_owners_ = nullptr; }
-    ~HardOff() { o_.hard_owners_ = saved_; }
+    explicit HardOff(const Obstacles& o) : o_(o), saved_(o.hard_owners_), saved_unrip_(o.unrippable_) { o.hard_owners_ = o.unrippable_ = nullptr; }
+    ~HardOff() { o_.hard_owners_ = saved_; o_.unrippable_ = saved_unrip_; }
     HardOff(const HardOff&) = delete;
     HardOff& operator=(const HardOff&) = delete;
 
    private:
     const Obstacles& o_;
     const std::vector<std::uint8_t>* saved_;
+    const std::vector<std::uint8_t>* saved_unrip_;
+  };
+  // Marks routed connection owners (indexed by owner id, non-zero = unrippable) that soft/negotiated queries
+  // treat as blocked (2) instead of rippable (1). Null means all routed owners are rippable.
+  void set_unrippable(const std::vector<std::uint8_t>* owners) const { unrippable_ = owners; }
+  // Current unrippable-owner mask, or null when all routed owners are rippable.
+  const std::vector<std::uint8_t>* unrippable() const { return unrippable_; }
+  // RAII guard installing an unrippable-owner mask on an Obstacles instance for the current scope.
+  class ScopedUnrippable {
+   public:
+    // Sets `owners` as the active unrippable mask on `obs` until this guard leaves scope.
+    ScopedUnrippable(const Obstacles& obs, const std::vector<std::uint8_t>* owners) : obs_(obs), prev_(obs.unrippable()) {
+      obs_.set_unrippable(owners);
+    }
+    // Restores the previous unrippable-owner mask on `obs`.
+    ~ScopedUnrippable() { obs_.set_unrippable(prev_); }
+    ScopedUnrippable(const ScopedUnrippable&) = delete;
+    ScopedUnrippable& operator=(const ScopedUnrippable&) = delete;
+
+   private:
+    const Obstacles& obs_;
+    const std::vector<std::uint8_t>* prev_;
   };
   // Reference path: test probes against every edge of a zone fill instead of the fill's edge index (the answers
   // are the same; tests/test_design_rules.cpp).
@@ -254,6 +279,7 @@ class Obstacles {
   Coord vias_off_pads_max_ = 2'000'000;
   mutable bool pad_via_exempt_ = false;
   mutable const std::vector<std::uint8_t>* hard_owners_ = nullptr;
+  mutable const std::vector<std::uint8_t>* unrippable_ = nullptr;
   bool via_keeps_off(const drc::CopperItem& it) const;
   std::vector<std::pair<geom::Shape, const model::Zone*>> keepouts_;
   std::vector<geom::Shape> mask_open_[2];  // solder-mask openings drawn as graphics (front, back)
