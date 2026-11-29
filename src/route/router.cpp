@@ -3532,7 +3532,9 @@ struct Router::Impl {
   bool search_and_commit(const Connection& c, bool soft_mode) {
     soft = soft_mode;
     const long caller_cap = expansion_cap;
-    const UnrippableInfo unrip = soft_mode ? fill_unrippable(c.net) : UnrippableInfo{};
+    // The mask mirrors commit()'s victim rules; a completion LNS probe (--lns-complete) returns before them and lifts
+    // and restores its victims itself, so its probes keep crossing all routed copper (TM-6's chains as before).
+    const UnrippableInfo unrip = soft_mode && !lns_probing ? fill_unrippable(c.net) : UnrippableInfo{};
     last_search_had_unrippable = unrip.any;
     // Skip an attempt that already failed in exactly this situation.
     const Point pa0 = b.pads[static_cast<std::size_t>(c.pad_a)].pos;
