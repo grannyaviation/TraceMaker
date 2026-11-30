@@ -50,7 +50,8 @@ def main() -> int:
     (work / "b.kicad_dru").write_text(RULES)
     (work / "out.kicad_dru").write_text(RULES)  # the DRC reads the rules beside the board it checks
     # SIG cannot cross (outer layers closed by the area rule, inner layers to all but GND): enough work for GND after it.
-    r = subprocess.run([tm, "route", str(work / "b.kicad_pcb"), "-o", str(work / "out.kicad_pcb"), "--work", "1000000", "--variants", "1",
+    # Since the completion fixes (19f7246) SIG's failed searches use up a 1 M budget and GND is never tried; at 1.5 M it routes.
+    r = subprocess.run([tm, "route", str(work / "b.kicad_pcb"), "-o", str(work / "out.kicad_pcb"), "--work", "2000000", "--variants", "1",
                         "--threads", "1", "--no-kb", "--no-gpu"], capture_output=True, text=True)
     if r.returncode not in (0, 3):
         print(r.stdout[-2000:], r.stderr[-2000:])
